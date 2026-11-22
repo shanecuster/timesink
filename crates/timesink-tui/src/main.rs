@@ -143,6 +143,7 @@ fn run_interface(db: Db, mut map: AppMap) -> Result<()> {
         theme: *theme::find_or_default(&settings.theme),
         banner: settings.banner,
         assign: assign::Assign::Closed,
+        assign_sites: false,
         site_categories: Vec::new(),
         scroll: Scroll::default(),
         limits: Cell::new([0; 4]),
@@ -243,9 +244,9 @@ fn run(
                 // While the app editor is open it gets every key (so typing "q" in a name
                 // does not quit).
                 if app.assign != assign::Assign::Closed {
-                    if let Some(write) =
-                        assign::handle_key(&mut app.assign, key, &app.category_names)
-                    {
+                    // The picker offers app and website categories together.
+                    let known = app.shared_categories();
+                    if let Some(write) = assign::handle_key(&mut app.assign, key, &known) {
                         app.notice = Some(apply_assignment(app, db, map, &write));
                         reload(app, db, map, view);
                         last_refresh = Instant::now();
@@ -341,7 +342,14 @@ fn run(
                         None
                     }
                     KeyCode::Char('a') => {
+                        app.assign_sites = false;
                         app.assign = assign::open(app.ordered_apps());
+                        None
+                    }
+                    KeyCode::Char('w') => {
+                        // The same editor, on the website rows; saved to `domains.conf`.
+                        app.assign_sites = true;
+                        app.assign = assign::open(app.ordered_sites_for_editor());
                         None
                     }
                     KeyCode::Char('t') => {
@@ -434,6 +442,20 @@ fn run(
 /// Save an edit from the app editor to `apps.conf`, re-read the file and describe what
 /// happened. One line is appended for each raw class the row stands for.
 fn apply_assignment(app: &mut App, db: &Db, map: &mut AppMap, write: &assign::Write) -> String {
+    // A website edit goes to `domains.conf`; the site lines are re-read on the next
+    // refresh (which the caller runs), so only the file needs writing here.
+    if app.assign_sites {
+        let result = paths::domains_conf_path().and_then(|path| {
+            for raw in &write.raws {
+                appmap::append_entry(&path, raw, &write.display, &write.category)?;
+            }
+            Ok(())
+        });
+        return match result {
+            Ok(()) => format!(" {} is now in {}", write.display, write.category),
+            Err(e) => format!(" could not update domains.conf: {e:#}"),
+        };
+    }
     let result = paths::apps_conf_path().and_then(|path| {
         for raw in &write.raws {
             appmap::append_entry(&path, raw, &write.display, &write.category)?;

@@ -6,6 +6,9 @@
 #   site  display  category    same layout as apps.conf; the site is the main domain
 #
 # Only the main site is ever stored: gist.github.com is recorded as github.com.
+#
+# You do not have to edit this file by hand: press w in the interface to name a site and
+# pick its category. Sites use the same categories (and colours) as applications.
 
 browser = zen, firefox
 

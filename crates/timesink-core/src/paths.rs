@@ -148,6 +148,11 @@ pub fn apps_conf_path() -> Result<PathBuf> {
     Ok(config_dir()?.join("apps.conf"))
 }
 
+/// Where `domains.conf` lives (also where the interface appends website entries).
+pub fn domains_conf_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("domains.conf"))
+}
+
 /// Where `sync.conf` lives: the CouchDB address and login. It holds a password, so it is
 /// only ever read from here and should be readable by you alone (`chmod 600`).
 pub fn sync_conf_path() -> Result<PathBuf> {
