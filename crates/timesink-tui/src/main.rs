@@ -146,7 +146,7 @@ fn run_interface(db: Db, mut map: AppMap) -> Result<()> {
         assign_sites: false,
         site_categories: Vec::new(),
         scroll: Scroll::default(),
-        limits: Cell::new([0; 4]),
+        limits: Cell::new([0; 5]),
         device: None,
         devices: db.devices().unwrap_or_default(),
         syncing: false,

@@ -50,7 +50,7 @@ pub struct App {
     pub scroll: Scroll,
     /// The furthest each list can scroll, written by `draw` so key presses can be kept in
     /// range (indexed by `Panel::index`).
-    pub limits: Cell<[usize; 4]>,
+    pub limits: Cell<[usize; 5]>,
     /// Show only this computer's rows (None = all computers combined).
     pub device: Option<String>,
     /// Every computer with rows here, for the `d` key.
@@ -80,6 +80,8 @@ pub enum Panel {
     Sites,
     /// The month-by-month table of the Year and All time views.
     Months,
+    /// Website time added up by category (only when website time is recorded).
+    SiteCategories,
 }
 
 impl Panel {
@@ -90,6 +92,7 @@ impl Panel {
             Panel::Categories => 1,
             Panel::Sites => 2,
             Panel::Months => 3,
+            Panel::SiteCategories => 4,
         }
     }
 }
@@ -100,28 +103,28 @@ pub struct Scroll {
     /// The list the scroll keys act on.
     pub focus: Panel,
     /// Rows scrolled off the top, per panel.
-    pub offsets: [usize; 4],
+    pub offsets: [usize; 5],
 }
 
 impl Default for Scroll {
     fn default() -> Self {
         Scroll {
             focus: Panel::Apps,
-            offsets: [0; 4],
+            offsets: [0; 5],
         }
     }
 }
 
 impl Scroll {
     /// Move the focused list by `delta` rows, never past its first row or its last page.
-    pub fn by(&mut self, delta: isize, limits: [usize; 4]) {
+    pub fn by(&mut self, delta: isize, limits: [usize; 5]) {
         let i = self.focus.index();
         let max = limits[i];
         self.offsets[i] = self.offsets[i].saturating_add_signed(delta).min(max);
     }
 
     /// Jump the focused list to its top (`false`) or its end (`true`).
-    pub fn jump(&mut self, to_end: bool, limits: [usize; 4]) {
+    pub fn jump(&mut self, to_end: bool, limits: [usize; 5]) {
         let i = self.focus.index();
         self.offsets[i] = if to_end { limits[i] } else { 0 };
     }
@@ -238,6 +241,7 @@ impl App {
     pub fn panels(&self) -> Vec<Panel> {
         let mut out = vec![Panel::Apps, Panel::Categories];
         if !self.snapshot.sites.is_empty() {
+            out.push(Panel::SiteCategories);
             out.push(Panel::Sites);
         }
         if self.snapshot.by_month() {
@@ -257,6 +261,24 @@ impl App {
             }
         }
         all
+    }
+
+    /// Website time added up by category, biggest first (or A to Z with "Other" last when
+    /// sorting by name). Websites with no category of their own are counted under "Other".
+    pub fn site_category_totals(&self) -> Vec<(String, i64)> {
+        let mut totals: Vec<(String, i64)> = Vec::new();
+        for site in &self.snapshot.sites {
+            match totals.iter_mut().find(|(name, _)| *name == site.category) {
+                Some(entry) => entry.1 += site.secs,
+                None => totals.push((site.category.clone(), site.secs)),
+            }
+        }
+        if self.sort == SortMode::Name {
+            totals.sort_by_key(|(name, _)| (name == "Other", name.to_lowercase()));
+        } else {
+            totals.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        }
+        totals
     }
 
     /// The website rows as editor rows: the site itself is what a `domains.conf` line is
@@ -502,9 +524,17 @@ fn draw_summary(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         (snap.sites.len() as u16 + 2).clamp(4, 9)
     };
-    let [cat_area, app_area, sites_area] = Layout::vertical([
+    // The website categories sit just above the Sites list, sized to their rows.
+    let site_cats = app.site_category_totals();
+    let site_cats_h = if site_cats.is_empty() {
+        0
+    } else {
+        (site_cats.len() as u16 + 2).clamp(4, 7)
+    };
+    let [cat_area, app_area, site_cats_area, sites_area] = Layout::vertical([
         Constraint::Length((snap.categories.len() as u16 + 2).clamp(4, 12)),
         Constraint::Min(3),
+        Constraint::Length(site_cats_h),
         Constraint::Length(sites_h),
     ])
     .areas(area);
@@ -580,9 +610,48 @@ fn draw_summary(frame: &mut Frame, area: Rect, app: &App) {
         app_area,
     );
 
+    if site_cats_h > 0 {
+        draw_site_categories(frame, site_cats_area, app, &site_cats);
+    }
     if sites_h > 0 {
         draw_sites(frame, sites_area, app);
     }
+}
+
+/// Website time by category: one bar per category, in the same colours as the
+/// Categories panel (the two panels share one category list).
+fn draw_site_categories(frame: &mut Frame, area: Rect, app: &App, totals: &[(String, i64)]) {
+    let max = totals.iter().map(|c| c.1).max().unwrap_or(1).max(1);
+    let all: i64 = totals.iter().map(|c| c.1).sum();
+    let shared = app.shared_categories();
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let rows = area.height.saturating_sub(2) as usize;
+    let (skip, hint) = app.window(Panel::SiteCategories, totals.len(), rows);
+    let lines: Vec<Line> = totals
+        .iter()
+        .skip(skip)
+        .take(rows)
+        .map(|(name, secs)| {
+            let index = shared.iter().position(|c| c == name);
+            bar_line(
+                name,
+                *secs,
+                max,
+                inner_w,
+                tc(app.theme.category_color(index)),
+                12,
+                tc(app.theme.border),
+            )
+        })
+        .collect();
+    frame.render_widget(
+        Paragraph::new(lines).block(app.list_block(
+            format!(" Site categories · {}{} ", fmt_duration(all), hint),
+            Panel::SiteCategories,
+            totals.len() > rows,
+        )),
+        area,
+    );
 }
 
 /// Website time (domains only), shown when the optional browser extension is in use.
@@ -1214,7 +1283,7 @@ mod tests {
             assign_sites: false,
             site_categories: Vec::new(),
             scroll: Scroll::default(),
-            limits: Cell::new([0; 4]),
+            limits: Cell::new([0; 5]),
             device: None,
             devices: Vec::new(),
             syncing: false,
@@ -1459,7 +1528,7 @@ mod tests {
             assign_sites: false,
             site_categories: Vec::new(),
             scroll: Scroll::default(),
-            limits: Cell::new([0; 4]),
+            limits: Cell::new([0; 5]),
             device: None,
             devices: Vec::new(),
             syncing: false,
@@ -1717,6 +1786,44 @@ mod tests {
         for (w, h) in [(1, 1), (30, 6), (60, 10)] {
             let _ = render(&app, w, h);
         }
+    }
+
+    /// Website time is added up by category, uncategorised sites land in "Other", and the
+    /// panel appears (with its total) only when there are websites.
+    #[test]
+    fn site_categories_add_up_website_time() {
+        let mut app = sample_app(View::Today);
+        let site = |name: &str, category: &str, secs: i64| timesink_core::data::SiteTotal {
+            site: format!("{name}.com"),
+            display: name.into(),
+            category: category.into(),
+            secs,
+        };
+        app.snapshot.sites = vec![
+            site("github", "Development", 1200),
+            site("docs", "Development", 600),
+            site("claude", "Other", 3000),
+            site("espn", "Sports", 300),
+        ];
+        let totals = app.site_category_totals();
+        assert_eq!(
+            totals,
+            vec![
+                ("Other".to_string(), 3000),
+                ("Development".to_string(), 1800),
+                ("Sports".to_string(), 300),
+            ]
+        );
+        assert!(app.panels().contains(&Panel::SiteCategories));
+        let screen = render(&app, 120, 60);
+        assert!(screen.contains("Site categories"), "{screen}");
+        // 3000 + 1800 + 300 seconds = 1h 25m in total.
+        assert!(screen.contains("1h 25m"), "{screen}");
+
+        app.snapshot.sites.clear();
+        assert!(app.site_category_totals().is_empty());
+        assert!(!app.panels().contains(&Panel::SiteCategories));
+        assert!(!render(&app, 120, 60).contains("Site categories"));
     }
 
     /// The website editor lists the sites, keys its rows by the site (what a `domains.conf`
