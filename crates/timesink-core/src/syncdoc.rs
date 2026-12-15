@@ -182,6 +182,55 @@ pub fn parse_conf_doc(doc: &Value) -> Result<(String, ConfLists)> {
     ))
 }
 
+/// The id of a computer's device-notes document: `devs:<device>` (see [`crate::devices`]).
+pub fn devs_doc_id(device: &str) -> String {
+    format!("devs:{device}")
+}
+
+/// The device named by a device-notes document id; `None` for other ids.
+pub fn parse_devs_doc_id(id: &str) -> Option<String> {
+    let device = id.strip_prefix("devs:")?;
+    (!device.is_empty()).then(|| device.to_string())
+}
+
+/// Build the device-notes document for a computer: the notes IT wrote (about itself or any
+/// other device). Like every document it has one writer, so there are no conflicts; the
+/// computers merge each other's with "newest note wins" (`devices::merge_notes`).
+///
+/// ```json
+/// { "_id": "devs:mangrove", "type": "devs", "device": "mangrove", "schema": 1,
+///   "notes": { "pixel-10-pro-xl": { "test": true, "removed": null, "updated": 1760000000 } } }
+/// ```
+pub fn build_devs_doc(
+    device: &str,
+    notes: &crate::devices::DeviceNotes,
+    rev: Option<&str>,
+) -> Value {
+    let mut doc = json!({
+        "_id": devs_doc_id(device),
+        "type": "devs",
+        "device": device,
+        "schema": DOC_SCHEMA,
+        "notes": crate::devices::notes_to_json(notes),
+    });
+    if let Some(rev) = rev {
+        doc["_rev"] = json!(rev);
+    }
+    doc
+}
+
+/// Read a device-notes document back into (writer, notes). Missing notes count as none, so
+/// a document from a newer version still works; a wrong id or writer is an error.
+pub fn parse_devs_doc(doc: &Value) -> Result<(String, crate::devices::DeviceNotes)> {
+    let id = doc["_id"].as_str().context("document has no _id")?;
+    let device =
+        parse_devs_doc_id(id).ok_or_else(|| anyhow!("'{id}' is not a device-notes document"))?;
+    if doc["device"].as_str() != Some(device.as_str()) {
+        return Err(anyhow!("'{id}' names a different device inside"));
+    }
+    Ok((device, crate::devices::notes_from_json(&doc["notes"])))
+}
+
 /// Build the document for one computer's day. `rev` is the revision CouchDB last gave us
 /// for this document (needed to update it), if there is one.
 pub fn build_doc(device: &str, day: i64, rows: &DayRows, rev: Option<&str>) -> Value {
@@ -360,5 +409,43 @@ mod tests {
         bad["device"] = json!("other");
         assert!(parse_conf_doc(&bad).is_err());
         assert_eq!(parse_conf_doc_id("day:mangrove:2026-01-01"), None);
+    }
+    #[test]
+    fn device_notes_documents_round_trip() {
+        use crate::devices::{DeviceNote, DeviceNotes, Removal};
+        let mut notes = DeviceNotes::new();
+        notes.insert(
+            "pixel-10-pro-xl".into(),
+            DeviceNote {
+                test: true,
+                removed: None,
+                updated: 100,
+            },
+        );
+        notes.insert(
+            "old-phone".into(),
+            DeviceNote {
+                test: false,
+                removed: Some(Removal::Keep),
+                updated: 200,
+            },
+        );
+        let doc = build_devs_doc("mangrove", &notes, Some("2-abc"));
+        assert_eq!(doc["_id"], "devs:mangrove");
+        assert_eq!(doc["_rev"], "2-abc");
+        assert_eq!(
+            parse_devs_doc(&doc).unwrap(),
+            ("mangrove".to_string(), notes)
+        );
+        // Ids of other kinds are not device-notes documents.
+        assert_eq!(parse_devs_doc_id("conf:mangrove"), None);
+        assert_eq!(parse_devs_doc_id("devs:"), None);
+        // A document whose inside names a different device is refused.
+        let mut wrong = doc.clone();
+        wrong["device"] = json!("laptop");
+        assert!(parse_devs_doc(&wrong).is_err());
+        // A document without notes reads as no notes.
+        let bare = json!({"_id": "devs:deck", "device": "deck"});
+        assert!(parse_devs_doc(&bare).unwrap().1.is_empty());
     }
 }

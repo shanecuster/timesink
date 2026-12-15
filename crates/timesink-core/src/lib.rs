@@ -11,6 +11,7 @@ pub mod config;
 pub mod data;
 pub mod db;
 pub mod demo;
+pub mod devices;
 pub mod domains;
 pub mod listen;
 pub mod model;

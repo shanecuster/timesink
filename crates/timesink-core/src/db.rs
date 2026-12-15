@@ -661,6 +661,133 @@ impl Db {
     }
 }
 
+/// Notes about devices (see [`crate::devices`]). Like the shared lists they are kept in
+/// `sync_state` as JSON, so no new table and no database migration is needed.
+impl Db {
+    /// The notes THIS computer wrote, about itself or any other device.
+    pub fn own_device_notes(&self) -> Result<crate::devices::DeviceNotes> {
+        Ok(self
+            .sync_state("devs_own")?
+            .map(|text| notes_from_text(&text))
+            .unwrap_or_default())
+    }
+
+    /// Save the notes this computer wrote (they are uploaded by the next sync).
+    fn set_own_device_notes(&self, notes: &crate::devices::DeviceNotes) -> Result<()> {
+        self.set_sync_state(
+            "devs_own",
+            &crate::devices::notes_to_json(notes).to_string(),
+        )
+    }
+
+    /// The notes this computer last uploaded successfully, to tell whether they changed.
+    pub fn own_device_notes_uploaded(&self) -> Result<Option<crate::devices::DeviceNotes>> {
+        Ok(self
+            .sync_state("devs_own_uploaded")?
+            .map(|text| notes_from_text(&text)))
+    }
+
+    /// Remember the notes that were just uploaded.
+    pub fn set_own_device_notes_uploaded(&self, notes: &crate::devices::DeviceNotes) -> Result<()> {
+        self.set_sync_state(
+            "devs_own_uploaded",
+            &crate::devices::notes_to_json(notes).to_string(),
+        )
+    }
+
+    /// Remember another computer's notes, replacing what was kept for it; `None` forgets them.
+    pub fn set_remote_device_notes(
+        &self,
+        writer: &str,
+        notes: Option<&crate::devices::DeviceNotes>,
+    ) -> Result<()> {
+        let key = format!("devs:{writer}");
+        match notes {
+            Some(n) => self.set_sync_state(&key, &crate::devices::notes_to_json(n).to_string()),
+            None => {
+                self.conn
+                    .execute("DELETE FROM sync_state WHERE key = ?1", [&key])?;
+                Ok(())
+            }
+        }
+    }
+
+    /// The notes of every other computer that has uploaded some, as (writer, notes).
+    pub fn remote_device_notes(&self) -> Result<Vec<(String, crate::devices::DeviceNotes)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, value FROM sync_state WHERE key LIKE 'devs:%' ORDER BY key")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (key, value) = row?;
+            let writer = key.trim_start_matches("devs:").to_string();
+            out.push((writer, notes_from_text(&value)));
+        }
+        Ok(out)
+    }
+
+    /// Everyone's notes combined, the newest note for each device winning.
+    pub fn merged_device_notes(&self) -> Result<crate::devices::DeviceNotes> {
+        let own = self.own_device_notes()?;
+        let remote = self.remote_device_notes()?;
+        let mut layers: Vec<(&str, &crate::devices::DeviceNotes)> =
+            vec![(self.device_id.as_str(), &own)];
+        layers.extend(remote.iter().map(|(w, n)| (w.as_str(), n)));
+        Ok(crate::devices::merge_notes(&layers))
+    }
+
+    /// Write a note about `device`, starting from what is currently known about it.
+    /// `edit` receives the merged note (if any) and returns the new one; it is stored as
+    /// this computer's note for that device and goes out with the next sync.
+    fn write_device_note(
+        &self,
+        device: &str,
+        edit: impl FnOnce(Option<&crate::devices::DeviceNote>) -> crate::devices::DeviceNote,
+    ) -> Result<()> {
+        let merged = self.merged_device_notes()?;
+        let note = edit(merged.get(device));
+        let mut own = self.own_device_notes()?;
+        own.insert(device.to_string(), note);
+        self.set_own_device_notes(&own)
+    }
+
+    /// Mark `device` as a test device (or clear the mark). Any computer can do this for any
+    /// device, this one included.
+    pub fn mark_test_device(&self, device: &str, test: bool, now: i64) -> Result<()> {
+        self.write_device_note(device, |cur| crate::devices::with_test(cur, test, now))
+    }
+
+    /// Remove `device` from the list, keeping or deleting its data. A computer cannot
+    /// remove itself: the others would simply stop seeing a device that is still recording.
+    /// (This only writes the note; deleting the data is the job of `timesink_sync`.)
+    pub fn remove_device(
+        &self,
+        device: &str,
+        removal: crate::devices::Removal,
+        now: i64,
+    ) -> Result<()> {
+        if device == self.device_id {
+            anyhow::bail!("this computer cannot be removed from itself");
+        }
+        self.write_device_note(device, |cur| {
+            crate::devices::with_removal(cur, Some(removal), now)
+        })
+    }
+
+    /// Bring back a device that was removed with "keep its data".
+    pub fn restore_device(&self, device: &str, now: i64) -> Result<()> {
+        self.write_device_note(device, |cur| crate::devices::with_removal(cur, None, now))
+    }
+}
+
+/// Notes from the JSON text kept in `sync_state`; unreadable text gives no notes.
+fn notes_from_text(text: &str) -> crate::devices::DeviceNotes {
+    serde_json::from_str(text)
+        .map(|v| crate::devices::notes_from_json(&v))
+        .unwrap_or_default()
+}
+
 /// Lists as the JSON text kept in `sync_state`.
 fn conf_to_json(l: &crate::syncdoc::ConfLists) -> String {
     serde_json::json!({
@@ -1741,5 +1868,69 @@ mod listening_tests {
         assert!(db.remote_confs().unwrap().is_empty());
         db.set_own_conf_uploaded(&lists).unwrap();
         assert_eq!(db.own_conf_uploaded().unwrap(), Some(lists));
+    }
+    #[test]
+    fn device_notes_are_written_merged_and_remembered() {
+        use crate::devices::{DeviceNote, DeviceNotes, Removal};
+        let db = Db::open_in_memory("mangrove").unwrap();
+        assert!(db.merged_device_notes().unwrap().is_empty());
+
+        // This computer marks the phone as a test device.
+        db.mark_test_device("pixel", true, 100).unwrap();
+        assert!(db.merged_device_notes().unwrap()["pixel"].test);
+
+        // Another computer's newer note wins; an older one would not.
+        let newer = DeviceNotes::from([(
+            "pixel".to_string(),
+            DeviceNote {
+                test: false,
+                removed: None,
+                updated: 500,
+            },
+        )]);
+        db.set_remote_device_notes("laptop", Some(&newer)).unwrap();
+        assert!(!db.merged_device_notes().unwrap()["pixel"].test);
+        assert_eq!(db.remote_device_notes().unwrap().len(), 1);
+
+        // Changing it here now beats the laptop's note, even with a slow clock.
+        db.mark_test_device("pixel", true, 200).unwrap();
+        let merged = db.merged_device_notes().unwrap();
+        assert!(merged["pixel"].test);
+        assert_eq!(merged["pixel"].updated, 501);
+
+        // Removing keeps the test flag; restoring brings the device back.
+        db.remove_device("pixel", Removal::Keep, 600).unwrap();
+        let merged = db.merged_device_notes().unwrap();
+        assert_eq!(merged["pixel"].removed, Some(Removal::Keep));
+        assert!(merged["pixel"].test);
+        db.restore_device("pixel", 700).unwrap();
+        assert_eq!(db.merged_device_notes().unwrap()["pixel"].removed, None);
+
+        // Forgetting a computer's notes drops them from the merge.
+        db.set_remote_device_notes("laptop", None).unwrap();
+        assert!(db.remote_device_notes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_computer_cannot_remove_itself() {
+        use crate::devices::Removal;
+        let db = Db::open_in_memory("mangrove").unwrap();
+        assert!(db.remove_device("mangrove", Removal::Delete, 10).is_err());
+        assert!(db.merged_device_notes().unwrap().is_empty());
+        // It can still flag itself as a test device (an emulator marking itself, say).
+        db.mark_test_device("mangrove", true, 10).unwrap();
+        assert!(db.merged_device_notes().unwrap()["mangrove"].test);
+    }
+
+    #[test]
+    fn the_uploaded_notes_are_remembered_to_spot_changes() {
+        let db = Db::open_in_memory("mangrove").unwrap();
+        assert_eq!(db.own_device_notes_uploaded().unwrap(), None);
+        db.mark_test_device("pixel", true, 5).unwrap();
+        let own = db.own_device_notes().unwrap();
+        db.set_own_device_notes_uploaded(&own).unwrap();
+        assert_eq!(db.own_device_notes_uploaded().unwrap(), Some(own));
+        // The notes live in sync_state, so the shared-lists query does not see them.
+        assert!(db.remote_confs().unwrap().is_empty());
     }
 }
