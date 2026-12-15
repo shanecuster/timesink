@@ -342,14 +342,13 @@ fn run(
                         None
                     }
                     KeyCode::Char('a') => {
-                        app.assign_sites = false;
-                        app.assign = assign::open(app.ordered_apps());
+                        // The editor on the application rows (or a notice if there are none).
+                        app.open_editor(false);
                         None
                     }
                     KeyCode::Char('w') => {
                         // The same editor, on the website rows; saved to `domains.conf`.
-                        app.assign_sites = true;
-                        app.assign = assign::open(app.ordered_sites_for_editor());
+                        app.open_editor(true);
                         None
                     }
                     KeyCode::Char('t') => {

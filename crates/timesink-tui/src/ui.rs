@@ -184,6 +184,27 @@ impl App {
         apps
     }
 
+    /// Open the name and category editor on the rows of the current view: the applications
+    /// (the `a` key) or, with `sites` set, the websites (the `w` key).
+    ///
+    /// The editor only opens when there is something to pick. If the view has no rows (for
+    /// example Today before any browsing, or a computer that has not recorded websites yet)
+    /// it stays closed and says why in the footer, so the key never looks broken.
+    pub fn open_editor(&mut self, sites: bool) {
+        self.assign_sites = sites;
+        let rows = if sites {
+            self.ordered_sites_for_editor()
+        } else {
+            self.ordered_apps()
+        };
+        self.assign = assign::open(rows);
+        if self.assign == Assign::Closed {
+            // `assign::open` returns `Closed` only for an empty list.
+            let what = if sites { "websites" } else { "applications" };
+            self.notice = Some(format!(" no {what} in this view"));
+        }
+    }
+
     /// A bordered box in the theme's border colour with a title in the text colour.
     fn block<'a>(&self, title: impl Into<Line<'a>>) -> Block<'a> {
         Block::default()
@@ -2033,6 +2054,32 @@ mod tests {
         let screen = render(&app, 100, 30);
         assert!(screen.contains("could not read"));
         assert!(!screen.contains("Wrote /tmp"));
+    }
+
+    #[test]
+    fn the_editor_opens_on_rows_and_says_so_when_there_are_none() {
+        // Applications are listed in the sample, so `a` opens the editor with no notice.
+        let mut app = sample_app(View::Today);
+        app.open_editor(false);
+        assert!(matches!(app.assign, Assign::PickApp { .. }));
+        assert!(!app.assign_sites);
+        assert!(app.notice.is_none());
+
+        // The sample has no website rows, so `w` stays closed and the footer explains.
+        app.assign = Assign::Closed;
+        app.open_editor(true);
+        assert_eq!(app.assign, Assign::Closed);
+        assert!(app.assign_sites);
+        let screen = render(&app, 100, 30);
+        assert!(screen.contains("no websites in this view"), "{screen}");
+
+        // The same for applications when the view has none.
+        app.notice = None;
+        app.snapshot.apps.clear();
+        app.open_editor(false);
+        assert_eq!(app.assign, Assign::Closed);
+        let screen = render(&app, 100, 30);
+        assert!(screen.contains("no applications in this view"), "{screen}");
     }
 
     #[test]
