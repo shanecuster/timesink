@@ -12,6 +12,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use timesink_core::db::Db;
+use timesink_core::devices::Removal;
 use timesink_core::syncdoc::{self, ConfLists, DayRows};
 
 /// Where to find the CouchDB server and how to log in (from `sync.conf`).
@@ -138,6 +139,12 @@ pub trait Remote {
     /// few and small, so they are read whole on each sync instead of through the changes
     /// feed (which a computer may already have read past before it knew about them).
     fn conf_docs(&mut self) -> Result<Vec<Value>>;
+    /// Every device-notes document (`devs:<device>`) currently on the server, read whole on
+    /// each sync for the same reason as [`Remote::conf_docs`].
+    fn device_note_docs(&mut self) -> Result<Vec<Value>>;
+    /// The (id, revision) of every document whose id starts with `prefix`, without reading
+    /// the documents. Used to find a removed device's documents so they can be deleted.
+    fn doc_revs(&mut self, prefix: &str) -> Result<Vec<(String, String)>>;
 }
 
 /// What a sync run did.
@@ -155,6 +162,13 @@ pub struct Report {
     pub lists_uploaded: bool,
     /// How many other computers' lists were downloaded and changed.
     pub lists_downloaded: usize,
+    /// Whether this computer's notes about devices (test flags, removals) were uploaded.
+    pub notes_uploaded: bool,
+    /// How many other computers' notes about devices were downloaded and changed.
+    pub notes_downloaded: usize,
+    /// Set when another computer removed THIS device from the list. Nothing is uploaded
+    /// while it is set; the screen should tell the person.
+    pub removed_here: Option<Removal>,
 }
 
 /// How many changes are fetched per request.
@@ -172,12 +186,159 @@ pub fn run(db: &Db, remote: &mut dyn Remote) -> Result<Report> {
 pub fn run_with_lists(db: &Db, remote: &mut dyn Remote, own: Option<&ConfLists>) -> Result<Report> {
     let mut report = Report::default();
     remote.ensure_db()?;
-    upload(db, remote, &mut report)?;
+    // The notes about devices come first: they say whether this very device was removed,
+    // in which case it must not upload anything.
+    if let Err(e) = sync_device_notes(db, remote, &mut report) {
+        report.warnings.push(format!("device notes: {e:#}"));
+    }
+    let removed_here = db
+        .merged_device_notes()?
+        .get(db.device_id())
+        .and_then(|note| note.removed);
+    report.removed_here = removed_here;
+    if removed_here.is_none() {
+        upload(db, remote, &mut report)?;
+    }
     download(db, remote, &mut report)?;
-    if let Err(e) = sync_lists(db, remote, own, &mut report) {
+    // Lists are only shared by a device that is still in the list.
+    let lists = if removed_here.is_none() { own } else { None };
+    if let Err(e) = sync_lists(db, remote, lists, &mut report) {
         report.warnings.push(format!("names and categories: {e:#}"));
     }
+    // Last, so rows that just arrived from a deleted device are removed again.
+    purge_deleted_devices(db)?;
     Ok(report)
+}
+
+/// Share the notes about devices: upload ours if they changed, keep a copy of everyone
+/// else's, and learn our own document's revision.
+fn sync_device_notes(db: &Db, remote: &mut dyn Remote, report: &mut Report) -> Result<()> {
+    let device = db.device_id().to_string();
+    let id = syncdoc::devs_doc_id(&device);
+    let own = db.own_device_notes()?;
+    // Send only when we have notes and they differ from what was last sent.
+    if !own.is_empty() && db.own_device_notes_uploaded()?.as_ref() != Some(&own) {
+        let mut rev = db.doc_rev(&id)?;
+        let mut result = PutResult::Conflict;
+        // A conflict means the server holds a newer revision than we remember: learn it and
+        // try once more.
+        for attempt in 0..2 {
+            if attempt == 1 {
+                rev = remote.current_rev(&id)?;
+            }
+            result = remote
+                .put_docs(&[syncdoc::build_devs_doc(&device, &own, rev.as_deref())])?
+                .remove(0);
+            if result != PutResult::Conflict {
+                break;
+            }
+        }
+        match result {
+            PutResult::Ok(rev) => {
+                db.set_doc_rev(&id, Some(&rev))?;
+                db.set_own_device_notes_uploaded(&own)?;
+                report.notes_uploaded = true;
+            }
+            PutResult::Conflict => report
+                .warnings
+                .push("device notes: still in conflict, will retry".into()),
+            PutResult::Failed(why) => report.warnings.push(format!("device notes: {why}")),
+        }
+    }
+    // Download everyone else's.
+    for doc in remote.device_note_docs()? {
+        let Ok((writer, notes)) = syncdoc::parse_devs_doc(&doc) else {
+            continue;
+        };
+        if writer == device {
+            if let Some(rev) = doc["_rev"].as_str() {
+                db.set_doc_rev(&id, Some(rev))?;
+            }
+            continue;
+        }
+        let known = db
+            .remote_device_notes()?
+            .into_iter()
+            .find(|(w, _)| *w == writer)
+            .map(|(_, n)| n);
+        if known.as_ref() != Some(&notes) {
+            db.set_remote_device_notes(&writer, Some(&notes))?;
+            report.notes_downloaded += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Delete from this database the data of every device that was removed with "delete".
+/// This computer's own data is never touched, even if it was the one removed.
+fn purge_deleted_devices(db: &Db) -> Result<()> {
+    for (device, note) in db.merged_device_notes()? {
+        if note.removed == Some(Removal::Delete) && device != db.device_id() {
+            db.purge_device(&device)?;
+        }
+    }
+    Ok(())
+}
+
+/// Remove `device` from the list of devices, on every computer.
+///
+/// - [`Removal::Keep`]: only writes the note. It works offline and goes out with the next
+///   sync; the device's history keeps counting in the "all devices" totals.
+/// - [`Removal::Delete`]: needs the server. Its day documents and its shared lists are
+///   deleted FIRST; only when that worked is the note written and the local data purged. If
+///   the server cannot be reached, nothing at all is changed and an error comes back. The
+///   other computers purge their copies when the note reaches them.
+///
+/// A computer cannot remove itself.
+pub fn remove_device(
+    db: &Db,
+    remote: &mut dyn Remote,
+    device: &str,
+    removal: Removal,
+    now: i64,
+) -> Result<()> {
+    if device == db.device_id() {
+        bail!("this computer cannot be removed from itself");
+    }
+    if removal == Removal::Keep {
+        return db.remove_device(device, removal, now);
+    }
+    remote.ensure_db()?;
+    // Find the documents first; an unreachable server fails here, before anything changes.
+    let mut docs = Vec::new();
+    for (id, rev) in remote.doc_revs("day:")? {
+        // `day:<device>:<date>`: compare the whole device name, so "pixel" never matches
+        // a device called "pixel-2".
+        if syncdoc::parse_doc_id(&id).is_some_and(|(d, _)| d == device) {
+            docs.push(json!({"_id": id, "_rev": rev, "_deleted": true}));
+        }
+    }
+    let conf_id = syncdoc::conf_doc_id(device);
+    for (id, rev) in remote.doc_revs(&conf_id)? {
+        if id == conf_id {
+            docs.push(json!({"_id": id, "_rev": rev, "_deleted": true}));
+        }
+    }
+    if !docs.is_empty() {
+        let results = remote.put_docs(&docs)?;
+        if results.len() != docs.len() {
+            bail!("the server answered with the wrong number of results");
+        }
+        if let Some(bad) = results.iter().position(|r| !matches!(r, PutResult::Ok(_))) {
+            bail!(
+                "the server would not delete {}; nothing was removed from the list",
+                docs[bad]["_id"].as_str().unwrap_or("a document")
+            );
+        }
+    }
+    // The server is clean: now the note, then our own copy of the data.
+    db.remove_device(device, removal, now)?;
+    db.purge_device(device)?;
+    // Send the note straight away so the other computers learn it at their next sync. A
+    // failure here is not fatal: the note is saved and goes out with the next sync.
+    let mut report = Report::default();
+    let _ = sync_device_notes(db, remote, &mut report);
+    Ok(())
 }
 
 /// Share the lists: upload ours if they changed, then keep a copy of everyone else's.
@@ -420,6 +581,37 @@ pub struct HttpRemote {
 }
 
 impl HttpRemote {
+    /// The rows of `_all_docs` for every id starting with `prefix` (from `prefix` up to
+    /// `prefix` followed by the highest character), with the documents when asked.
+    fn all_docs(&mut self, prefix: &str, include_docs: bool) -> Result<Vec<Value>> {
+        let query = format!(
+            "/_all_docs?include_docs={include_docs}&startkey={}&endkey={}",
+            pct_encode(&format!("\"{prefix}\"")),
+            pct_encode(&format!("\"{prefix}{}\"", '\u{fff0}'))
+        );
+        let resp: Value = self
+            .agent
+            .get(&self.url(&query))
+            .set("Authorization", &self.auth)
+            .call()
+            .map_err(Self::describe)?
+            .into_json()
+            .context("reading the document list")?;
+        Ok(resp["rows"]
+            .as_array()
+            .context("unexpected document list answer")?
+            .clone())
+    }
+
+    /// The documents themselves for every id starting with `prefix`.
+    fn docs_with_prefix(&mut self, prefix: &str) -> Result<Vec<Value>> {
+        Ok(self
+            .all_docs(prefix, true)?
+            .iter()
+            .filter_map(|r| r.get("doc").filter(|d| !d.is_null()).cloned())
+            .collect())
+    }
+
     /// Prepare a connection (nothing is sent yet).
     pub fn new(config: SyncConfig) -> Self {
         use base64::Engine;
@@ -528,24 +720,22 @@ impl Remote for HttpRemote {
     }
 
     fn conf_docs(&mut self) -> Result<Vec<Value>> {
-        // Every id from "conf:" up to "conf:" followed by the highest character.
-        let query = format!(
-            "/_all_docs?include_docs=true&startkey={}&endkey={}",
-            pct_encode("\"conf:\""),
-            pct_encode("\"conf:\u{fff0}\"")
-        );
-        let resp: Value = self
-            .agent
-            .get(&self.url(&query))
-            .set("Authorization", &self.auth)
-            .call()
-            .map_err(Self::describe)?
-            .into_json()
-            .context("reading the lists")?;
-        let rows = resp["rows"].as_array().context("unexpected lists answer")?;
+        self.docs_with_prefix("conf:")
+    }
+
+    fn device_note_docs(&mut self) -> Result<Vec<Value>> {
+        self.docs_with_prefix("devs:")
+    }
+
+    fn doc_revs(&mut self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let rows = self.all_docs(prefix, false)?;
         Ok(rows
             .iter()
-            .filter_map(|r| r.get("doc").filter(|d| !d.is_null()).cloned())
+            .filter_map(|r| {
+                let id = r["id"].as_str()?;
+                let rev = r["value"]["rev"].as_str()?;
+                Some((id.to_string(), rev.to_string()))
+            })
             .collect())
     }
 
@@ -609,9 +799,27 @@ mod tests {
         fail_puts: bool,
         /// How many upload requests were made.
         put_calls: usize,
+        /// When set, the server cannot be reached at all (reads and uploads both fail).
+        unreachable: bool,
     }
 
     impl MemRemote {
+        /// The live documents whose id starts with `prefix`, each with its `_rev`, by id.
+        fn docs_with_prefix(&self, prefix: &str) -> Vec<Value> {
+            let mut docs: Vec<Value> = self
+                .docs
+                .iter()
+                .filter(|(id, (_, _, _, deleted))| id.starts_with(prefix) && !deleted)
+                .map(|(_, (_, rev, doc, _))| {
+                    let mut doc = doc.clone();
+                    doc["_rev"] = json!(rev);
+                    doc
+                })
+                .collect();
+            docs.sort_by_key(|d| d["_id"].as_str().unwrap_or("").to_string());
+            docs
+        }
+
         /// Store a document as CouchDB would; returns the result.
         fn store(&mut self, doc: &Value) -> PutResult {
             let id = doc["_id"].as_str().unwrap().to_string();
@@ -646,11 +854,14 @@ mod tests {
 
     impl Remote for MemRemote {
         fn ensure_db(&mut self) -> Result<()> {
+            if self.unreachable {
+                bail!("could not reach the server");
+            }
             Ok(())
         }
         fn put_docs(&mut self, docs: &[Value]) -> Result<Vec<PutResult>> {
             self.put_calls += 1;
-            if self.fail_puts {
+            if self.fail_puts || self.unreachable {
                 bail!("could not reach the server");
             }
             Ok(docs.iter().map(|d| self.store(d)).collect())
@@ -663,18 +874,23 @@ mod tests {
                 .map(|(_, rev, _, _)| rev.clone()))
         }
         fn conf_docs(&mut self) -> Result<Vec<Value>> {
-            let mut docs: Vec<Value> = self
+            Ok(self.docs_with_prefix("conf:"))
+        }
+        fn device_note_docs(&mut self) -> Result<Vec<Value>> {
+            Ok(self.docs_with_prefix("devs:"))
+        }
+        fn doc_revs(&mut self, prefix: &str) -> Result<Vec<(String, String)>> {
+            if self.unreachable {
+                bail!("could not reach the server");
+            }
+            let mut revs: Vec<(String, String)> = self
                 .docs
                 .iter()
-                .filter(|(id, (_, _, _, deleted))| id.starts_with("conf:") && !deleted)
-                .map(|(_, (_, rev, doc, _))| {
-                    let mut doc = doc.clone();
-                    doc["_rev"] = json!(rev);
-                    doc
-                })
+                .filter(|(id, (_, _, _, deleted))| id.starts_with(prefix) && !deleted)
+                .map(|(id, (_, rev, _, _))| (id.clone(), rev.clone()))
                 .collect();
-            docs.sort_by_key(|d| d["_id"].as_str().unwrap_or("").to_string());
-            Ok(docs)
+            revs.sort();
+            Ok(revs)
         }
         fn changes(&mut self, since: &str, limit: usize) -> Result<(Vec<Change>, String)> {
             let since: u64 = since.parse().unwrap_or(0);
@@ -1175,5 +1391,174 @@ mod tests {
         let r = run_with_lists(&db, &mut remote, Some(&empty)).unwrap();
         assert!(!r.lists_uploaded);
         assert!(!remote.docs.contains_key("conf:mangrove"));
+    }
+    /// A computer called `name` that has recorded one minute on `day` with `app`.
+    fn computer(name: &str, day: i64, app: &str) -> Db {
+        let db = Db::open_in_memory(name).unwrap();
+        record(&db, day * DAY_SECS + 10, 60, app);
+        db
+    }
+
+    /// The names of the devices that have rows in `db`, sorted.
+    fn who(db: &Db) -> Vec<String> {
+        db.devices().unwrap()
+    }
+
+    #[test]
+    fn a_test_flag_set_on_one_computer_reaches_the_others() {
+        use timesink_core::devices::DeviceStatus;
+        let mut remote = MemRemote::default();
+        let desk = computer("mangrove", 2, "zen");
+        let phone = computer("pixel", 2, "chrome");
+        let laptop = computer("laptop", 2, "kitty");
+        for db in [&desk, &phone, &laptop] {
+            run(db, &mut remote).unwrap();
+        }
+        // The desktop marks the phone as a test device (the phone never said so itself).
+        desk.mark_test_device("pixel", true, 1_000).unwrap();
+        let r = run(&desk, &mut remote).unwrap();
+        assert!(r.notes_uploaded);
+        // Nothing new: the next sync sends nothing again.
+        assert!(!run(&desk, &mut remote).unwrap().notes_uploaded);
+        let r = run(&laptop, &mut remote).unwrap();
+        assert_eq!(r.notes_downloaded, 1);
+        // The laptop now hides the phone by default, and its totals leave it out.
+        let rows = laptop.apply_device_choices(&Default::default()).unwrap();
+        let pixel = rows.iter().find(|r| r.name == "pixel").unwrap();
+        assert_eq!(pixel.status, DeviceStatus::Hidden);
+        assert_eq!(
+            laptop
+                .intervals_between(0, 9 * DAY_SECS, None)
+                .unwrap()
+                .len(),
+            2
+        );
+        // A second download of the same note changes nothing.
+        assert_eq!(run(&laptop, &mut remote).unwrap().notes_downloaded, 0);
+    }
+
+    #[test]
+    fn the_newest_flag_wins_when_two_computers_disagree() {
+        let mut remote = MemRemote::default();
+        let a = computer("mangrove", 2, "zen");
+        let b = computer("laptop", 2, "kitty");
+        a.mark_test_device("pixel", true, 100).unwrap();
+        b.mark_test_device("pixel", false, 200).unwrap();
+        for db in [&a, &b, &a, &b] {
+            run(db, &mut remote).unwrap();
+        }
+        for db in [&a, &b] {
+            assert!(!db.merged_device_notes().unwrap()["pixel"].test);
+        }
+    }
+
+    #[test]
+    fn removing_with_keep_works_offline_and_history_still_counts() {
+        use timesink_core::devices::DeviceStatus;
+        let mut remote = MemRemote::default();
+        let desk = computer("mangrove", 2, "zen");
+        let old = computer("old-phone", 2, "chrome");
+        run(&old, &mut remote).unwrap();
+        run(&desk, &mut remote).unwrap();
+        // The server being down does not matter for "keep": only the note is written.
+        remote.unreachable = true;
+        remove_device(&desk, &mut remote, "old-phone", Removal::Keep, 500).unwrap();
+        remote.unreachable = false;
+        let r = run(&desk, &mut remote).unwrap();
+        assert!(r.notes_uploaded);
+        // Gone from the list, still counted in the totals, data still on the server.
+        let rows = desk.apply_device_choices(&Default::default()).unwrap();
+        assert_eq!(
+            rows.iter().find(|r| r.name == "old-phone").unwrap().status,
+            DeviceStatus::Retired
+        );
+        assert_eq!(
+            desk.intervals_between(0, 9 * DAY_SECS, None).unwrap().len(),
+            2
+        );
+        assert!(remote.docs.contains_key("day:old-phone:1970-01-03"));
+        // The old phone, still running, learns it was removed and uploads nothing more.
+        record(&old, 5 * DAY_SECS / DAY_SECS, 60, "later");
+        let before = remote.docs.len();
+        let r = run(&old, &mut remote).unwrap();
+        assert_eq!(r.removed_here, Some(Removal::Keep));
+        assert_eq!(r.uploaded, 0);
+        assert_eq!(remote.docs.len(), before);
+        // A removed device can be brought back, and then uploads again.
+        desk.restore_device("old-phone", 900).unwrap();
+        run(&desk, &mut remote).unwrap();
+        let r = run(&old, &mut remote).unwrap();
+        assert_eq!(r.removed_here, None);
+        assert_eq!(r.uploaded, 1);
+    }
+
+    #[test]
+    fn removing_with_delete_clears_the_server_and_every_computer() {
+        let mut remote = MemRemote::default();
+        let desk = computer("mangrove", 2, "zen");
+        let laptop = computer("laptop", 2, "kitty");
+        let dead = computer("dead-phone", 2, "chrome");
+        // A device whose name starts the same must not be touched.
+        let twin = computer("dead-phone-2", 2, "firefox");
+        // Two rounds, so every computer has seen everyone else's rows.
+        for db in [&dead, &twin, &desk, &laptop, &dead, &twin, &desk, &laptop] {
+            run(db, &mut remote).unwrap();
+        }
+        assert_eq!(who(&laptop).len(), 4);
+        remove_device(&desk, &mut remote, "dead-phone", Removal::Delete, 500).unwrap();
+        // The server lost the device's day and lists, nothing else.
+        assert!(!remote
+            .docs
+            .get("day:dead-phone:1970-01-03")
+            .is_some_and(|d| !d.3));
+        assert!(remote
+            .docs
+            .get("day:dead-phone-2:1970-01-03")
+            .is_some_and(|d| !d.3));
+        // This computer purged it right away; the note went out.
+        assert_eq!(who(&desk), vec!["dead-phone-2", "laptop", "mangrove"]);
+        // The laptop learns of it at its next sync and drops the rows.
+        let r = run(&laptop, &mut remote).unwrap();
+        assert_eq!(r.notes_downloaded, 1);
+        assert_eq!(who(&laptop), vec!["dead-phone-2", "laptop", "mangrove"]);
+        // A fresh computer never sees the device at all.
+        let fresh = Db::open_in_memory("new").unwrap();
+        run(&fresh, &mut remote).unwrap();
+        assert!(!who(&fresh).contains(&"dead-phone".to_string()));
+    }
+
+    #[test]
+    fn delete_changes_nothing_when_the_server_cannot_be_reached() {
+        let mut remote = MemRemote::default();
+        let desk = computer("mangrove", 2, "zen");
+        let dead = computer("dead-phone", 2, "chrome");
+        run(&dead, &mut remote).unwrap();
+        run(&desk, &mut remote).unwrap();
+        remote.unreachable = true;
+        assert!(remove_device(&desk, &mut remote, "dead-phone", Removal::Delete, 500).is_err());
+        remote.unreachable = false;
+        // No note, data still here and still on the server.
+        assert!(desk.merged_device_notes().unwrap().is_empty());
+        assert!(who(&desk).contains(&"dead-phone".to_string()));
+        assert!(remote
+            .docs
+            .get("day:dead-phone:1970-01-03")
+            .is_some_and(|d| !d.3));
+    }
+
+    #[test]
+    fn a_computer_cannot_remove_itself_and_its_own_data_survives_a_delete_note() {
+        let mut remote = MemRemote::default();
+        let desk = computer("mangrove", 2, "zen");
+        let phone = computer("pixel", 2, "chrome");
+        run(&phone, &mut remote).unwrap();
+        run(&desk, &mut remote).unwrap();
+        assert!(remove_device(&desk, &mut remote, "mangrove", Removal::Keep, 1).is_err());
+        remove_device(&desk, &mut remote, "pixel", Removal::Delete, 500).unwrap();
+        // The phone learns it was deleted: it stops uploading, but keeps its own rows
+        // (deleting someone's own recordings is left to them).
+        let r = run(&phone, &mut remote).unwrap();
+        assert_eq!(r.removed_here, Some(Removal::Delete));
+        assert!(who(&phone).contains(&"pixel".to_string()));
     }
 }
