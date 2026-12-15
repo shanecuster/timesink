@@ -1011,7 +1011,9 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     } else if let Some(msg) = &app.notice {
         msg.clone()
     } else {
-        " ←/→ view · [ ] step · c dates · s sort · a apps · t theme · e export · r refresh · ? help · q quit"
+        // `r` (refresh now) is only in the help overlay: the screen refreshes itself every
+        // few seconds, and a longer line would crowd the sync note off narrower terminals.
+        " ←/→ view · [ ] step · c dates · s sort · a apps · w sites · t theme · e export · ? help · q quit"
             .to_string()
     };
     // The sync note sits at the right edge, but only where it does not run into the text.
@@ -2034,6 +2036,15 @@ mod tests {
         let screen = render(&sample_app(View::Today), 100, 30);
         assert!(screen.contains("s sort"));
         assert!(screen.contains("e export"));
+    }
+
+    #[test]
+    fn footer_lists_both_editor_keys() {
+        // Wide enough for the whole hint line, so the keys after the new one still show.
+        let screen = render(&sample_app(View::Today), 120, 30);
+        assert!(screen.contains("a apps"), "{screen}");
+        assert!(screen.contains("w sites"), "{screen}");
+        assert!(screen.contains("q quit"), "{screen}");
     }
 
     #[test]
