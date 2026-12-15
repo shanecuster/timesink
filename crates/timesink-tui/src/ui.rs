@@ -55,6 +55,8 @@ pub struct App {
     pub device: Option<String>,
     /// Every computer with rows here, for the `d` key.
     pub devices: Vec<String>,
+    /// Your own show/hide choice per device (kept in `tui.conf`, never synced).
+    pub device_choices: std::collections::BTreeMap<String, bool>,
     /// Is a sync running in the background?
     pub syncing: bool,
     /// The range typed for the Custom view (None until one is chosen).
@@ -1309,6 +1311,7 @@ mod tests {
             limits: Cell::new([0; 5]),
             device: None,
             devices: Vec::new(),
+            device_choices: Default::default(),
             syncing: false,
             sync_note: None,
             offset: 0,
@@ -1554,6 +1557,7 @@ mod tests {
             limits: Cell::new([0; 5]),
             device: None,
             devices: Vec::new(),
+            device_choices: Default::default(),
             syncing: false,
             sync_note: None,
             offset: 0,

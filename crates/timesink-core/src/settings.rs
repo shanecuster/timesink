@@ -10,8 +10,14 @@
 //! theme = Everforest
 //! sort = time
 //! banner = on
+//! show_device = pixel-10-pro-xl
+//! hide_device = emulator
 //! ```
+//!
+//! `show_device` / `hide_device` lines are this screen's own choices in the device list
+//! (the `d` key). They are never synced: each computer decides what it wants to look at.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -25,6 +31,9 @@ pub struct Settings {
     pub sort_by_name: bool,
     /// Whether the title banner (name, date, day sparkline) is shown.
     pub banner: bool,
+    /// Your own show (`true`) or hide (`false`) choice per device. A choice beats the shared
+    /// "test device" default; a device with no choice follows that default.
+    pub device_choices: BTreeMap<String, bool>,
 }
 
 impl Default for Settings {
@@ -33,6 +42,7 @@ impl Default for Settings {
             theme: crate::theme::DEFAULT_THEME.to_string(),
             sort_by_name: false,
             banner: true,
+            device_choices: BTreeMap::new(),
         }
     }
 }
@@ -62,6 +72,13 @@ impl Settings {
                     "off" | "false" | "no" => s.banner = false,
                     _ => {}
                 },
+                // A later line for the same device replaces an earlier one.
+                "show_device" if !value.is_empty() => {
+                    s.device_choices.insert(value.to_string(), true);
+                }
+                "hide_device" if !value.is_empty() => {
+                    s.device_choices.insert(value.to_string(), false);
+                }
                 _ => {}
             }
         }
@@ -70,7 +87,7 @@ impl Settings {
 
     /// The file text for these settings.
     pub fn render(&self) -> String {
-        format!(
+        let mut text = format!(
             "# Written by the timesink interface; edit freely.\n\
              theme = {}\n\
              sort = {}\n\
@@ -78,7 +95,13 @@ impl Settings {
             self.theme,
             if self.sort_by_name { "name" } else { "time" },
             if self.banner { "on" } else { "off" },
-        )
+        );
+        // One line per device choice, in name order so the file does not shuffle.
+        for (device, show) in &self.device_choices {
+            let key = if *show { "show_device" } else { "hide_device" };
+            text.push_str(&format!("{key} = {device}\n"));
+        }
+        text
     }
 
     /// Load from `path`. A missing file just means the defaults.
@@ -130,6 +153,7 @@ mod tests {
             theme: "Catppuccin Macchiato".into(),
             sort_by_name: true,
             banner: false,
+            device_choices: BTreeMap::from([("pixel".to_string(), false)]),
         };
         assert_eq!(Settings::parse(&s.render()), s);
     }
@@ -143,9 +167,24 @@ mod tests {
             theme: "Dracula".into(),
             sort_by_name: true,
             banner: true,
+            device_choices: BTreeMap::new(),
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path).unwrap(), s);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn device_choices_are_saved_and_read_back_in_name_order() {
+        let mut s = Settings::default();
+        s.device_choices.insert("pixel".into(), true);
+        s.device_choices.insert("emulator".into(), false);
+        let text = s.render();
+        assert!(text.contains("hide_device = emulator\nshow_device = pixel\n"));
+        assert_eq!(Settings::parse(&text), s);
+        // The last line for a device wins, and empty names are ignored.
+        let parsed = Settings::parse("show_device = a\nhide_device = a\nshow_device =\n");
+        assert_eq!(parsed.device_choices.get("a"), Some(&false));
+        assert_eq!(parsed.device_choices.len(), 1);
     }
 }

@@ -149,6 +149,7 @@ fn run_interface(db: Db, mut map: AppMap) -> Result<()> {
         limits: Cell::new([0; 5]),
         device: None,
         devices: db.devices().unwrap_or_default(),
+        device_choices: settings.device_choices.clone(),
         syncing: false,
         sync_note: None,
         offset: 0,
@@ -478,6 +479,7 @@ fn save_settings(app: &mut App) {
         theme: app.theme.name.to_string(),
         sort_by_name: app.sort == SortMode::Name,
         banner: app.banner,
+        device_choices: app.device_choices.clone(),
     };
     let result = paths::tui_settings_path().and_then(|p| settings.save(&p));
     if let Err(e) = result {
