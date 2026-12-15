@@ -161,7 +161,7 @@ cargo install --path crates/timesink-tui
 timesink
 ```
 
-Eight views (a Sites panel is added when the optional browser extension has recorded website time): **Today** (category and application bars, active time by hour,
+Eight views (a Site categories panel and a Sites panel are added when the optional browser extension has recorded website time): **Today** (category and application bars, active time by hour,
 a coloured timeline of the day and listening time), **7 days** and **30 days**
 (a day-by-hour heatmap plus the same category and application bars), **Year**
 (the last 365 days) and **All time** (from the first day recorded). Year and All
@@ -191,7 +191,7 @@ The Categories and Applications lists can be sorted by time or by name (`s`).
 | `w` | the same for a website (when the Sites panel has rows); saved to `domains.conf`. Apps and websites share one category list and its colours |
 | `t` | next colour theme |
 | `b` | show / hide the title banner |
-| `p` | choose which list the scroll keys move (Applications, Categories, Sites, or the month table) |
+| `p` | choose which list the scroll keys move (Applications, Categories, Site categories, Sites, or the month table) |
 | `↑` `↓`, `j` `k`, `PgUp` `PgDn`, `Home` `End` | scroll that list when it holds more rows than fit |
 | `e` | export the view you are looking at (then `c` csv, `j` json, `m` markdown, `h` html, `Esc` cancel) |
 | `d` | show all computers combined, or one computer at a time (when more than one has synced) |
@@ -261,7 +261,7 @@ How it stays private and accurate:
   site, drops anything on your block list and writes it to the local database.
 - Site time counts only while the browser was the focused, non-idle window, so
   background tabs, idle time and other apps never add up. It is shown in a
-  separate **Sites** panel, not added to the totals.
+  separate **Sites** panel (with a **Site categories** panel above it), not added to the totals.
 
 Set it up:
 
