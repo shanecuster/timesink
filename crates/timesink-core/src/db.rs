@@ -811,6 +811,32 @@ impl Db {
         })
     }
 
+    /// Delete everything recorded by ANOTHER device from this database: its focus, listening
+    /// and site rows, the lists it shared, and the revisions remembered for its documents.
+    /// Returns how many rows were removed. This computer's own rows are never touched.
+    pub fn purge_device(&self, device: &str) -> Result<usize> {
+        if device == self.device_id {
+            anyhow::bail!("this computer's own data cannot be purged");
+        }
+        let mut removed = 0;
+        for table in ["intervals", "listening", "domains"] {
+            removed += self.conn.execute(
+                &format!("DELETE FROM {table} WHERE device_id = ?1"),
+                [device],
+            )?;
+        }
+        // Forget the device's documents too. Day ids look like `day:<device>:<date>`; the
+        // `substr` test is exact (unlike LIKE, a device name with % or _ cannot match more).
+        let day_prefix = format!("day:{device}:");
+        self.conn.execute(
+            "DELETE FROM sync_docs WHERE substr(doc_id, 1, ?1) = ?2",
+            params![day_prefix.chars().count() as i64, day_prefix],
+        )?;
+        self.set_doc_rev(&crate::syncdoc::conf_doc_id(device), None)?;
+        self.set_remote_conf(device, None)?;
+        Ok(removed)
+    }
+
     /// Bring back a device that was removed with "keep its data".
     pub fn restore_device(&self, device: &str, now: i64) -> Result<()> {
         self.write_device_note(device, |cur| crate::devices::with_removal(cur, None, now))
@@ -2028,5 +2054,32 @@ mod listening_tests {
             .domains_between(0, 20 * DAY_SECS, None)
             .unwrap()
             .is_empty());
+    }
+    #[test]
+    fn purging_a_device_removes_its_data_and_never_our_own() {
+        use crate::syncdoc::{DayRows, DAY_SECS};
+        let db = Db::open_in_memory("mangrove").unwrap();
+        let rows = DayRows {
+            intervals: vec![(0, 60, "zen".into(), "1".into())],
+            listening: vec![(0, 60, "spotify".into())],
+            domains: vec![(0, 60, "example.com".into())],
+        };
+        db.replace_day("pixel", 10, &rows).unwrap();
+        db.replace_day("deck", 10, &rows).unwrap();
+        db.set_doc_rev("day:pixel:1970-01-11", Some("1-a")).unwrap();
+        db.set_doc_rev("day:deck:1970-01-11", Some("1-b")).unwrap();
+        // 3 rows (focus, listening, site) were stored for the purged device.
+        assert_eq!(db.purge_device("pixel").unwrap(), 3);
+        assert_eq!(db.devices().unwrap(), vec!["deck"]);
+        assert_eq!(db.doc_rev("day:pixel:1970-01-11").unwrap(), None);
+        assert_eq!(
+            db.doc_rev("day:deck:1970-01-11").unwrap().as_deref(),
+            Some("1-b")
+        );
+        assert_eq!(
+            db.intervals_between(0, 20 * DAY_SECS, None).unwrap().len(),
+            1
+        );
+        assert!(db.purge_device("mangrove").is_err());
     }
 }
