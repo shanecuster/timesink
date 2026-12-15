@@ -16,6 +16,7 @@ use timesink_core::theme::{Rgb, Theme};
 use crate::assign::{self, Assign};
 use crate::banner;
 use crate::dates::DatePrompt;
+use crate::devlist::{self, Ask, DevList};
 use timesink_core::data::{DayRow, Snapshot, View};
 
 /// Everything the screen needs.
@@ -55,6 +56,11 @@ pub struct App {
     pub device: Option<String>,
     /// Every computer with rows here, for the `d` key.
     pub devices: Vec<String>,
+    /// Every device with its status (shown, hidden, removed), for the device list and the
+    /// title. Empty until the first reload.
+    pub device_rows: Vec<timesink_core::devices::DeviceRow>,
+    /// The device list popup (the `d` key).
+    pub devlist: DevList,
     /// Your own show/hide choice per device (kept in `tui.conf`, never synced).
     pub device_choices: std::collections::BTreeMap<String, bool>,
     /// Is a sync running in the background?
@@ -379,6 +385,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
     if let Some(prompt) = &app.date_prompt {
         draw_date_prompt(frame, area, app, prompt);
     }
+    if app.devlist != DevList::Closed {
+        draw_devlist(frame, area, app);
+    }
 }
 
 /// The title banner in three parts: the date line at the left edge, the name centred, and
@@ -475,7 +484,23 @@ fn draw_tabs(frame: &mut Frame, area: Rect, app: &App) {
         .unwrap_or(0);
     let scope = match (&app.device, app.devices.len() > 1) {
         (Some(d), _) => format!(" · {d}"),
-        (None, true) => " · all devices".to_string(),
+        (None, true) => {
+            // Say so when some devices are switched off, so a smaller total is no surprise.
+            let hidden = app
+                .device_rows
+                .iter()
+                .filter(|r| r.status == timesink_core::devices::DeviceStatus::Hidden)
+                .count();
+            if hidden == 0 {
+                " · all devices".to_string()
+            } else {
+                format!(
+                    " · {} of {} devices",
+                    app.devices.len() - hidden,
+                    app.devices.len()
+                )
+            }
+        }
         (None, false) => String::new(),
     };
     let sync = if app.syncing { " · syncing…" } else { "" };
@@ -1013,9 +1038,9 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     } else if let Some(msg) = &app.notice {
         msg.clone()
     } else {
-        // `r` (refresh now) is only in the help overlay: the screen refreshes itself every
+        // `r` (refresh now) and `t` (theme) are only in the help overlay: the screen refreshes itself every
         // few seconds, and a longer line would crowd the sync note off narrower terminals.
-        " ←/→ view · [ ] step · c dates · s sort · a apps · w sites · t theme · e export · ? help · q quit"
+        " ←/→ view · [ ] step · c dates · s sort · a apps · w sites · d devices · e export · ? help · q quit"
             .to_string()
     };
     // The sync note sits at the right edge, but only where it does not run into the text.
@@ -1053,6 +1078,98 @@ pub fn sync_note(last_ok: Option<i64>, last_failed: Option<i64>, now: i64) -> Op
     }
 }
 
+/// The device list popup: one row per device, then the keys (or the question being asked).
+fn draw_devlist(frame: &mut Frame, area: Rect, app: &App) {
+    use timesink_core::devices::DeviceStatus;
+    let DevList::Open { sel, ask } = &app.devlist else {
+        return;
+    };
+    let rows = devlist::listed(&app.device_rows);
+    let w = 66.min(area.width);
+    // Rows, a blank line, two lines of keys, and the border.
+    let h = (rows.len() as u16 + 6).clamp(8, 22).min(area.height);
+    let rect = Rect::new(
+        area.x + (area.width.saturating_sub(w)) / 2,
+        area.y + (area.height.saturating_sub(h)) / 2,
+        w,
+        h,
+    );
+    let accent = Style::default()
+        .fg(tc(app.theme.accent))
+        .add_modifier(Modifier::BOLD);
+    let mut lines: Vec<Line> = Vec::new();
+    let mut removed_header_done = false;
+    for (i, row) in rows.iter().enumerate() {
+        // A heading before the first removed device.
+        if row.status == DeviceStatus::Retired && !removed_header_done {
+            lines.push(Line::styled(" removed (history still counts)", app.muted()));
+            removed_header_done = true;
+        }
+        let mark = match row.status {
+            DeviceStatus::Shown => "[x]",
+            DeviceStatus::Hidden => "[ ]",
+            _ => "   ",
+        };
+        let mut label = format!(" {mark} {}", row.name);
+        if row.this_computer {
+            label.push_str("  (this one)");
+        }
+        if row.test {
+            label.push_str("  test");
+        }
+        if app.device.as_deref() == Some(row.name.as_str()) {
+            label.push_str("  viewing only this");
+        }
+        let style = if i == *sel {
+            Style::default().bg(tc(app.theme.selection))
+        } else if row.status == DeviceStatus::Retired {
+            app.muted()
+        } else {
+            Style::default()
+        };
+        lines.push(Line::styled(label, style));
+    }
+    if rows.is_empty() {
+        lines.push(Line::styled(" no devices yet", app.muted()));
+    }
+    lines.push(Line::from(""));
+    match ask {
+        Ask::None => {
+            lines.push(Line::styled(
+                " Space show/hide · t test device · o only this · a all",
+                app.muted(),
+            ));
+            lines.push(Line::styled(
+                " x remove (or bring back) · Esc close",
+                app.muted(),
+            ));
+        }
+        Ask::KeepOrDelete(device) => {
+            lines.push(Line::styled(format!(" Remove {device}?"), accent));
+            lines.push(Line::from(
+                " k keep its history · d delete its data · Esc cancel",
+            ));
+        }
+        Ask::ConfirmDelete(device) => {
+            lines.push(Line::styled(
+                format!(" Delete ALL data of {device}, here and on the server?"),
+                accent,
+            ));
+            lines.push(Line::from(
+                " This cannot be undone (run `timesink backup` first). y delete · Esc cancel",
+            ));
+        }
+    }
+    frame.render_widget(ratatui::widgets::Clear, rect);
+    // Clear resets the cells it covers, so the popup gets the theme colours explicitly.
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(Style::default().bg(tc(app.theme.bg)).fg(tc(app.theme.fg)))
+            .block(app.block(" Devices ")),
+        rect,
+    );
+}
+
 /// A small box listing the keys.
 fn draw_help(frame: &mut Frame, area: Rect, app: &App) {
     let w = 62.min(area.width);
@@ -1077,7 +1194,7 @@ fn draw_help(frame: &mut Frame, area: Rect, app: &App) {
         Line::from(" t               next colour theme"),
         Line::from(" b               show / hide the title banner"),
         Line::from(" e               export this view (csv, json, md, html)"),
-        Line::from(" d               all computers / each computer in turn"),
+        Line::from(" d               devices: show, hide, test flag, remove"),
         Line::from(" S               sync with CouchDB now"),
         Line::from(" r               refresh now"),
         Line::from(" ?               close this help"),
@@ -1312,6 +1429,8 @@ mod tests {
             device: None,
             devices: Vec::new(),
             device_choices: Default::default(),
+            device_rows: Vec::new(),
+            devlist: DevList::Closed,
             syncing: false,
             sync_note: None,
             offset: 0,
@@ -1419,6 +1538,58 @@ mod tests {
         assert!(screen.contains("1-8"));
         assert!(screen.contains("step back / forward"));
         assert!(screen.contains("custom range"));
+    }
+
+    /// Device rows for the screen tests: this computer, a hidden test phone, a removed one.
+    fn sample_device_rows() -> Vec<timesink_core::devices::DeviceRow> {
+        use timesink_core::devices::{DeviceRow, DeviceStatus};
+        let row = |name: &str, status, test, this| DeviceRow {
+            name: name.into(),
+            status,
+            test,
+            this_computer: this,
+        };
+        vec![
+            row("mangrove", DeviceStatus::Shown, false, true),
+            row("old-phone", DeviceStatus::Retired, false, false),
+            row("pixel", DeviceStatus::Hidden, true, false),
+        ]
+    }
+
+    #[test]
+    fn the_title_says_when_some_devices_are_switched_off() {
+        let mut app = sample_app(View::Week);
+        app.device_rows = sample_device_rows();
+        // Two devices are in the list (mangrove, pixel) and one of them is switched off.
+        app.devices = vec!["mangrove".into(), "pixel".into()];
+        assert!(render(&app, 120, 40).contains("1 of 2 devices"));
+    }
+
+    #[test]
+    fn the_device_list_shows_marks_flags_and_the_removed_section() {
+        let mut app = sample_app(View::Today);
+        app.device_rows = sample_device_rows();
+        app.devlist = crate::devlist::open(&app.device_rows, None);
+        let screen = render(&app, 120, 40);
+        assert!(screen.contains("[x] mangrove  (this one)"));
+        assert!(screen.contains("[ ] pixel  test"));
+        assert!(screen.contains("removed (history still counts)"));
+        assert!(screen.contains("old-phone"));
+        assert!(screen.contains("Space show/hide"));
+        // Asking to delete shows both the warning and the way out.
+        app.devlist = crate::devlist::DevList::Open {
+            sel: 1,
+            ask: crate::devlist::Ask::ConfirmDelete("pixel".into()),
+        };
+        let screen = render(&app, 120, 40);
+        assert!(screen.contains("Delete ALL data of pixel"));
+        assert!(screen.contains("cannot be undone"));
+    }
+
+    #[test]
+    fn the_footer_lists_the_devices_key() {
+        let app = sample_app(View::Today);
+        assert!(render(&app, 120, 40).contains("d devices"));
     }
 
     #[test]
@@ -1558,6 +1729,8 @@ mod tests {
             device: None,
             devices: Vec::new(),
             device_choices: Default::default(),
+            device_rows: Vec::new(),
+            devlist: DevList::Closed,
             syncing: false,
             sync_note: None,
             offset: 0,

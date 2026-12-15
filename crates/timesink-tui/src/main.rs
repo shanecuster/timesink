@@ -5,6 +5,7 @@ mod banner;
 mod cli;
 mod commands;
 mod dates;
+mod devlist;
 mod export;
 mod palette;
 mod ui;
@@ -126,12 +127,16 @@ fn start() -> Result<()> {
 
 /// Open the interactive screens and run them until the user quits.
 fn run_interface(db: Db, mut map: AppMap) -> Result<()> {
-    let snapshot = Snapshot::load_default(&db, &map, View::Today, None, now_ts(), &local_offset)?;
-    // Remembered choices (theme, sort order, banner). A broken settings file is not worth
-    // refusing to start over, so fall back to the defaults.
+    // Remembered choices (theme, sort order, banner, devices). A broken settings file is not
+    // worth refusing to start over, so fall back to the defaults.
     let settings = paths::tui_settings_path()
         .and_then(|p| Settings::load(&p))
         .unwrap_or_default();
+    // Work out which devices are switched off BEFORE the first numbers are read.
+    let device_rows = db
+        .apply_device_choices(&settings.device_choices)
+        .unwrap_or_default();
+    let snapshot = Snapshot::load_default(&db, &map, View::Today, None, now_ts(), &local_offset)?;
     let mut app = App {
         snapshot,
         category_names: map.categories(),
@@ -148,7 +153,9 @@ fn run_interface(db: Db, mut map: AppMap) -> Result<()> {
         scroll: Scroll::default(),
         limits: Cell::new([0; 5]),
         device: None,
-        devices: db.devices().unwrap_or_default(),
+        devices: listed_names(&device_rows),
+        device_rows,
+        devlist: devlist::DevList::Closed,
         device_choices: settings.device_choices.clone(),
         syncing: false,
         sync_note: None,
@@ -249,6 +256,17 @@ fn run(
                     let known = app.shared_categories();
                     if let Some(write) = assign::handle_key(&mut app.assign, key, &known) {
                         app.notice = Some(apply_assignment(app, db, map, &write));
+                        reload(app, db, map, view);
+                        last_refresh = Instant::now();
+                    }
+                    continue;
+                }
+
+                // While the device list is open it gets every key too.
+                if app.devlist != devlist::DevList::Closed {
+                    let action = devlist::handle_key(&mut app.devlist, &app.device_rows, key);
+                    if apply_device_action(app, db, action) {
+                        let view = app.snapshot.view;
                         reload(app, db, map, view);
                         last_refresh = Instant::now();
                     }
@@ -369,15 +387,9 @@ fn run(
                         Some(view)
                     }
                     KeyCode::Char('d') => {
-                        app.devices = db.devices().unwrap_or_default();
-                        if app.devices.len() < 2 {
-                            app.notice = Some(" only one computer has data here".into());
-                            None
-                        } else {
-                            app.device = next_device(&app.devices, app.device.as_deref());
-                            keep_offset = true;
-                            Some(view)
-                        }
+                        // The device list; the cursor starts on the device being viewed.
+                        app.devlist = devlist::open(&app.device_rows, app.device.as_deref());
+                        None
                     }
                     KeyCode::Char('S') => {
                         if app.syncing {
@@ -534,13 +546,77 @@ fn read_sync_note(db: &Db) -> Option<String> {
     ui::sync_note(time("last_ok"), time("last_failed"), now_ts())
 }
 
-/// The next choice after `current` in: all, then each computer, then all again.
-fn next_device(devices: &[String], current: Option<&str>) -> Option<String> {
-    match current {
-        None => devices.first().cloned(),
-        Some(c) => {
-            let i = devices.iter().position(|d| d == c)?;
-            devices.get(i + 1).cloned()
+/// The names of the devices that are in the list (shown or switched off, not removed).
+fn listed_names(rows: &[timesink_core::devices::DeviceRow]) -> Vec<String> {
+    use timesink_core::devices::DeviceStatus;
+    rows.iter()
+        .filter(|r| matches!(r.status, DeviceStatus::Shown | DeviceStatus::Hidden))
+        .map(|r| r.name.clone())
+        .collect()
+}
+
+/// Do what the device list asked for. Returns true when the numbers must be re-read.
+fn apply_device_action(app: &mut App, db: &Db, action: devlist::Action) -> bool {
+    use devlist::Action;
+    use timesink_core::devices::DeviceStatus;
+    match action {
+        Action::None => false,
+        Action::Message(text) => {
+            app.notice = Some(text);
+            false
+        }
+        Action::ToggleShown(name) => {
+            // Flip what is on screen now: a shown device is hidden and the other way round.
+            let now_shown = app
+                .device_rows
+                .iter()
+                .any(|r| r.name == name && r.status == DeviceStatus::Shown);
+            app.device_choices.insert(name, !now_shown);
+            save_settings(app);
+            true
+        }
+        Action::SetTest(name, test) => {
+            match db.mark_test_device(&name, test, now_ts()) {
+                Ok(()) => {
+                    // Changing the flag puts the device back on the default (a test device
+                    // is off, any other on), so an older choice does not hide the change.
+                    app.device_choices.remove(&name);
+                    save_settings(app);
+                    app.notice = Some(if test {
+                        format!(" {name} is a test device now (shared at the next sync)")
+                    } else {
+                        format!(" {name} is no longer a test device (shared at the next sync)")
+                    });
+                }
+                Err(e) => app.notice = Some(format!(" could not save that: {e:#}")),
+            }
+            true
+        }
+        Action::ViewOnly(name) => {
+            app.device = Some(name);
+            app.devlist = devlist::DevList::Closed;
+            true
+        }
+        Action::ViewAll => {
+            app.device = None;
+            app.devlist = devlist::DevList::Closed;
+            true
+        }
+        Action::Remove(name, removal) => {
+            app.notice = Some(
+                match commands::run_remove_device(db, &name, removal, now_ts()) {
+                    Ok(message) => message,
+                    Err(e) => format!(" could not remove {name}: {e:#}"),
+                },
+            );
+            true
+        }
+        Action::Restore(name) => {
+            app.notice = Some(match db.restore_device(&name, now_ts()) {
+                Ok(()) => format!(" {name} is back in the list (shared at the next sync)"),
+                Err(e) => format!(" could not bring {name} back: {e:#}"),
+            });
+            true
         }
     }
 }
@@ -572,14 +648,20 @@ fn earliest_day(db: &Db) -> Option<i64> {
 
 /// Recompute the numbers. A failure is shown in the footer, not fatal.
 fn reload(app: &mut App, db: &Db, map: &AppMap, view: View) {
-    app.devices = db.devices().unwrap_or_default();
+    // Work out which devices are switched off (shared test flags and removals, plus your own
+    // choices) before reading any numbers.
+    app.device_rows = db
+        .apply_device_choices(&app.device_choices)
+        .unwrap_or_default();
+    app.devices = listed_names(&app.device_rows);
     app.sync_note = read_sync_note(db);
-    // A device that vanished (forgotten elsewhere) goes back to the combined view.
-    if app
-        .device
-        .as_ref()
-        .is_some_and(|d| !app.devices.contains(d))
-    {
+    // A device that vanished or was deleted goes back to the combined view. (A removed device
+    // that was kept can still be looked at on its own.)
+    if app.device.as_ref().is_some_and(|d| {
+        !app.device_rows
+            .iter()
+            .any(|r| r.name == *d && r.status != timesink_core::devices::DeviceStatus::Gone)
+    }) {
         app.device = None;
     }
     let tz = &local_offset;
@@ -592,18 +674,5 @@ fn reload(app: &mut App, db: &Db, map: &AppMap, view: View) {
             attach_sites(app, db);
         }
         Err(e) => app.status = Some(format!(" could not read the database: {e:#}")),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn device_key_cycles_through_all_then_each_then_all() {
-        let d = vec!["deck".to_string(), "laptop".to_string()];
-        assert_eq!(super::next_device(&d, None), Some("deck".into()));
-        assert_eq!(super::next_device(&d, Some("deck")), Some("laptop".into()));
-        assert_eq!(super::next_device(&d, Some("laptop")), None);
-        // A device that disappeared falls back to the combined view.
-        assert_eq!(super::next_device(&d, Some("gone")), None);
     }
 }

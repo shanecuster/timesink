@@ -194,7 +194,7 @@ The Categories and Applications lists can be sorted by time or by name (`s`).
 | `p` | choose which list the scroll keys move (Applications, Categories, Site categories, Sites, or the month table) |
 | `↑` `↓`, `j` `k`, `PgUp` `PgDn`, `Home` `End` | scroll that list when it holds more rows than fit |
 | `e` | export the view you are looking at (then `c` csv, `j` json, `m` markdown, `h` html, `Esc` cancel) |
-| `d` | show all computers combined, or one computer at a time (when more than one has synced) |
+| `d` | the device list: switch computers on or off in the views, mark test devices, look at one alone, remove a device |
 | `S` | sync with CouchDB now, in the background |
 | `r` | refresh now (it also refreshes every 5 seconds) |
 | `?` | help |
@@ -381,8 +381,17 @@ downloads everyone else's, so nothing can conflict.
    reach the server (say the computer is off the tailnet) just fails and tries again
    at the next interval; nothing is lost.
 4. The footer of the interface shows how the last sync went ("synced 2m ago", or "sync failed 3m ago" if the latest try did not work), whoever ran it: the timer, `S` or the command line.
-5. In the interface, `d` switches between all computers combined (the default; time
-   that overlaps across computers is added up) and each computer alone.
+5. In the interface, `d` opens the device list. By default every device is combined (time
+   that overlaps across computers is added up). In the list you can:
+   - switch a device off for the views on this computer (`Space`; your choice stays on
+     this computer and is kept in `tui.conf`),
+   - mark a device as a test device (`t`), which switches it off everywhere by default
+     (shared through the server; any computer can do this for any device),
+   - look at one device alone (`o`) or go back to all (`a`),
+   - remove a device (`x`). **Keep** takes it out of the list but its history still counts
+     in the totals (a new phone, say), and it can be brought back. **Delete** erases its
+     data here and on the server, asks twice, and only works when the server can be reached
+     (run `timesink backup` first).
 
 What is shared: one CouchDB document per computer per UTC day, holding app focus
 intervals, listening and website time. **Window titles are never uploaded**; rows

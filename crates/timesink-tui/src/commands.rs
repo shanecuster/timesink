@@ -271,6 +271,44 @@ pub fn run_demo(days: i64, seed: u64, now: i64, tz: &dyn Fn(i64) -> i64) -> Resu
     ))
 }
 
+/// Remove `device` from the list of devices and say what happened.
+///
+/// "Keep" only writes a note (it goes out with the next sync, and works with no server).
+/// "Delete" needs the server and the sync settings: if either is missing or the server cannot
+/// be reached, nothing at all is changed.
+pub fn run_remove_device(
+    db: &Db,
+    device: &str,
+    removal: timesink_core::devices::Removal,
+    now: i64,
+) -> Result<String> {
+    use timesink_core::devices::Removal;
+    use timesink_sync::{self as sync, HttpRemote, SyncConfig};
+    match removal {
+        Removal::Keep => {
+            db.remove_device(device, removal, now)?;
+            Ok(format!(
+                " {device} removed; its history still counts (shared at the next sync)"
+            ))
+        }
+        Removal::Delete => {
+            let path = paths::sync_conf_path()?;
+            let text = std::fs::read_to_string(&path).with_context(|| {
+                format!(
+                    "deleting needs the sync server, but there are no sync settings at {}",
+                    path.display()
+                )
+            })?;
+            let config =
+                SyncConfig::parse(&text).with_context(|| format!("reading {}", path.display()))?;
+            let mut remote = HttpRemote::new(config);
+            sync::remove_device(db, &mut remote, device, removal, now)
+                .map_err(|e| anyhow::anyhow!("{e:#} (nothing was changed)"))?;
+            Ok(format!(" {device} and all its data were deleted"))
+        }
+    }
+}
+
 /// `timesink sync`: upload this computer's changed days and download the others'.
 /// With `status_only` nothing is sent; the setup and what is waiting are described.
 pub fn run_sync(db: &Db, status_only: bool) -> Result<String> {
@@ -334,6 +372,19 @@ pub fn run_sync(db: &Db, status_only: bool) -> Result<String> {
                 "got "
             },
             report.lists_downloaded
+        ));
+    }
+    if report.notes_uploaded || report.notes_downloaded > 0 {
+        out.push_str("\nDevice notes shared.");
+    }
+    // Another computer took this one out of the list: say so, because nothing is uploaded.
+    if let Some(removal) = report.removed_here {
+        out.push_str(&format!(
+            "\nThis device was removed from the device list on another computer ({}), so it no longer uploads.",
+            match removal {
+                timesink_core::devices::Removal::Keep => "its history is kept",
+                timesink_core::devices::Removal::Delete => "its data was deleted from the server",
+            }
         ));
     }
     for warning in &report.warnings {
@@ -511,5 +562,17 @@ mod tests {
         assert!(check_sandbox(Some("0")).is_err());
         assert!(check_sandbox(Some("")).is_err());
         assert!(check_sandbox(Some("1")).is_ok());
+    }
+    #[test]
+    fn removing_with_keep_needs_no_server_and_this_computer_cannot_be_removed() {
+        use timesink_core::devices::Removal;
+        let db = Db::open_in_memory("box").unwrap();
+        let message = run_remove_device(&db, "phone", Removal::Keep, 100).unwrap();
+        assert!(message.contains("history still counts"));
+        assert_eq!(
+            db.merged_device_notes().unwrap()["phone"].removed,
+            Some(Removal::Keep)
+        );
+        assert!(run_remove_device(&db, "box", Removal::Keep, 101).is_err());
     }
 }
