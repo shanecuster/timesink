@@ -188,6 +188,7 @@ The Categories and Applications lists can be sorted by time or by name (`s`).
 | `[` `]` | step back / forward one period (a day, a week, a quarter, ...) |
 | `s` | sort the lists by time or by name |
 | `a` | rename an app or move it to another category (or a new one); saved to `apps.conf` |
+| `w` | the same for a website (when the Sites panel has rows); saved to `domains.conf`. Apps and websites share one category list and its colours |
 | `t` | next colour theme |
 | `b` | show / hide the title banner |
 | `p` | choose which list the scroll keys move (Applications, Categories, Sites, or the month table) |

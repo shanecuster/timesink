@@ -41,7 +41,10 @@ pub struct App {
     pub banner: bool,
     /// The application name / category editor (the `a` key).
     pub assign: Assign,
-    /// Site categories from `domains.conf`, in order, for the Sites bar colours.
+    /// Is the editor open on websites (the `w` key) rather than applications (`a`)?
+    pub assign_sites: bool,
+    /// Categories used by sites (from `domains.conf` and other computers), in order. They
+    /// share the application categories' colours; only ones apps do not use come after.
     pub site_categories: Vec<String>,
     /// Which list is scrolled by the arrow keys, and how far each list is scrolled.
     pub scroll: Scroll,
@@ -241,6 +244,37 @@ impl App {
             out.push(Panel::Months);
         }
         out
+    }
+
+    /// Every category in one list: the application categories, then any that only
+    /// websites use. Sites are coloured and edited against this list, so a category has
+    /// the same colour in the Applications and Sites panels.
+    pub fn shared_categories(&self) -> Vec<String> {
+        let mut all = self.category_names.clone();
+        for c in &self.site_categories {
+            if c != timesink_core::appmap::OTHER && !all.contains(c) {
+                all.push(c.clone());
+            }
+        }
+        all
+    }
+
+    /// The website rows as editor rows: the site itself is what a `domains.conf` line is
+    /// keyed by, so it goes in `raws`.
+    pub fn ordered_sites_for_editor(&self) -> Vec<timesink_core::appmap::AppTotal> {
+        let mut sites = self.snapshot.sites.clone();
+        if self.sort == SortMode::Name {
+            sites.sort_by_key(|s| s.display.to_lowercase());
+        }
+        sites
+            .into_iter()
+            .map(|s| timesink_core::appmap::AppTotal {
+                display: s.display,
+                category: s.category,
+                secs: s.secs,
+                raws: vec![s.site],
+            })
+            .collect()
     }
 
     /// The colour of a category: its place in the config picks a slot in the current
@@ -567,7 +601,8 @@ fn draw_sites(frame: &mut Frame, area: Rect, app: &App) {
         .take(rows)
         .map(|s| {
             // Colour by the site's category, using the same theme accents as the apps.
-            let index = app.site_categories.iter().position(|c| *c == s.category);
+            let shared = app.shared_categories();
+            let index = shared.iter().position(|c| *c == s.category);
             bar_line(
                 &s.display,
                 s.secs,
@@ -944,6 +979,7 @@ fn draw_help(frame: &mut Frame, area: Rect, app: &App) {
         Line::from(" p               pick the list the arrow keys scroll"),
         Line::from(" ↑/↓, PgUp/PgDn  scroll that list (Home/End: top/bottom)"),
         Line::from(" a               rename an app / change its category"),
+        Line::from(" w               rename a website / change its category"),
         Line::from(" t               next colour theme"),
         Line::from(" b               show / hide the title banner"),
         Line::from(" e               export this view (csv, json, md, html)"),
@@ -1038,7 +1074,8 @@ fn draw_assign(frame: &mut Frame, area: Rect, app: &App) {
                 " ↑/↓ choose · Enter select · Esc cancel",
                 app.muted(),
             ));
-            (" Edit which app? ".to_string(), lines)
+            let what = if app.assign_sites { "website" } else { "app" };
+            (format!(" Edit which {what}? "), lines)
         }
         Assign::Name { target, text } => (
             format!(" Short name for {} ", truncate(&target.display, 24)),
@@ -1050,7 +1087,7 @@ fn draw_assign(frame: &mut Frame, area: Rect, app: &App) {
             ],
         ),
         Assign::PickCategory { name, sel, .. } => {
-            let rows = assign::category_rows(&app.category_names);
+            let rows = assign::category_rows(&app.shared_categories());
             let (a, b) = window(rows.len(), *sel);
             let mut lines: Vec<Line> = rows[a..b]
                 .iter()
@@ -1174,6 +1211,7 @@ mod tests {
             theme: timesink_core::theme::THEMES[0],
             banner: true,
             assign: Assign::Closed,
+            assign_sites: false,
             site_categories: Vec::new(),
             scroll: Scroll::default(),
             limits: Cell::new([0; 4]),
@@ -1418,6 +1456,7 @@ mod tests {
             theme: timesink_core::theme::THEMES[0],
             banner: true,
             assign: Assign::Closed,
+            assign_sites: false,
             site_categories: Vec::new(),
             scroll: Scroll::default(),
             limits: Cell::new([0; 4]),
@@ -1678,6 +1717,47 @@ mod tests {
         for (w, h) in [(1, 1), (30, 6), (60, 10)] {
             let _ = render(&app, w, h);
         }
+    }
+
+    /// The website editor lists the sites, keys its rows by the site (what a `domains.conf`
+    /// line needs), and offers categories that only websites use.
+    #[test]
+    fn website_editor_uses_sites_and_the_shared_category_list() {
+        let mut app = sample_app(View::Today);
+        app.snapshot.sites = vec![timesink_core::data::SiteTotal {
+            site: "claude.ai".into(),
+            display: "claude.ai".into(),
+            category: "Other".into(),
+            secs: 3400,
+        }];
+        app.site_categories = vec!["Research".into(), "Other".into()];
+        // Website-only categories come after the application ones; "Other" is never added.
+        let shared = app.shared_categories();
+        assert!(shared.len() > app.category_names.len());
+        assert_eq!(shared.last().map(String::as_str), Some("Research"));
+        assert!(!shared[app.category_names.len()..].contains(&"Other".to_string()));
+
+        app.assign_sites = true;
+        app.assign = crate::assign::open(app.ordered_sites_for_editor());
+        let screen = render(&app, 100, 30);
+        assert!(screen.contains("Edit which website?"), "{screen}");
+        assert!(screen.contains("claude.ai"), "{screen}");
+        // The editor finishes with the site as the key to write.
+        let key = |c| crossterm::event::KeyEvent::new(c, crossterm::event::KeyModifiers::NONE);
+        let known = app.shared_categories();
+        for code in [
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyCode::Enter,
+        ] {
+            crate::assign::handle_key(&mut app.assign, key(code), &known);
+        }
+        let done = crate::assign::handle_key(
+            &mut app.assign,
+            key(crossterm::event::KeyCode::Enter),
+            &known,
+        )
+        .expect("finished");
+        assert_eq!(done.raws, vec!["claude.ai".to_string()]);
     }
 
     #[test]
