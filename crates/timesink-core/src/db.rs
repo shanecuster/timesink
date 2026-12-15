@@ -35,6 +35,10 @@ pub struct Db {
     conn: Connection,
     /// Name of this computer, stored with every row.
     device_id: String,
+    /// Devices the "all devices" reads leave out (hidden or deleted ones, see
+    /// [`crate::devices::excluded_devices`]). Asking for one device by name still works.
+    /// It sits in a `RefCell` so the screen can change it through a shared `&Db`.
+    excluded: std::cell::RefCell<Vec<String>>,
 }
 
 impl Db {
@@ -60,6 +64,33 @@ impl Db {
         let conn = Connection::open(path)
             .with_context(|| format!("opening database {}", path.display()))?;
         Self::init(conn, device_id)
+    }
+
+    /// Choose the devices that "all devices" reads leave out. Reads that name one device
+    /// (`Some("pixel")`) ignore this list, so a hidden device can still be looked at alone.
+    pub fn set_excluded_devices(&self, names: Vec<String>) {
+        *self.excluded.borrow_mut() = names;
+    }
+
+    /// The excluded devices as a JSON array, the form the SQL reads them in (`json_each`).
+    fn excluded_json(&self) -> String {
+        serde_json::to_string(&*self.excluded.borrow()).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    /// Work out which devices to leave out from the notes kept here plus your own show/hide
+    /// `choices`, and apply it. Returns the device rows for the device list.
+    pub fn apply_device_choices(
+        &self,
+        choices: &std::collections::BTreeMap<String, bool>,
+    ) -> Result<Vec<crate::devices::DeviceRow>> {
+        let rows = crate::devices::device_rows(
+            &self.devices()?,
+            &self.device_id,
+            &self.merged_device_notes()?,
+            choices,
+        );
+        self.set_excluded_devices(crate::devices::excluded_devices(&rows));
+        Ok(rows)
     }
 
     /// Open a throwaway in-memory database (used by tests).
@@ -182,6 +213,7 @@ impl Db {
         Ok(Self {
             conn,
             device_id: device_id.to_string(),
+            excluded: std::cell::RefCell::new(Vec::new()),
         })
     }
 
@@ -389,20 +421,23 @@ impl Db {
         let mut stmt = self.conn.prepare(
             "SELECT id, device_id, start_ts, end_ts, app_class, title, workspace
              FROM intervals WHERE end_ts > ?1 AND start_ts < ?2
-               AND (?3 IS NULL OR device_id = ?3)
+               AND (device_id = ?3 OR (?3 IS NULL AND device_id NOT IN (SELECT value FROM json_each(?4))))
              ORDER BY start_ts, id",
         )?;
-        let rows = stmt.query_map(params![from_ts, to_ts, device], |row| {
-            Ok(StoredInterval {
-                id: row.get(0)?,
-                device_id: row.get(1)?,
-                start_ts: row.get(2)?,
-                end_ts: row.get(3)?,
-                app_class: row.get(4)?,
-                title: row.get(5)?,
-                workspace: row.get(6)?,
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![from_ts, to_ts, device, self.excluded_json()],
+            |row| {
+                Ok(StoredInterval {
+                    id: row.get(0)?,
+                    device_id: row.get(1)?,
+                    start_ts: row.get(2)?,
+                    end_ts: row.get(3)?,
+                    app_class: row.get(4)?,
+                    title: row.get(5)?,
+                    workspace: row.get(6)?,
+                })
+            },
+        )?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .context("reading intervals")
     }
@@ -417,12 +452,13 @@ impl Db {
     ) -> Result<Vec<(String, i64, i64)>> {
         let mut stmt = self.conn.prepare(
             "SELECT player, start_ts, end_ts FROM listening
-             WHERE end_ts > ?1 AND start_ts < ?2 AND (?3 IS NULL OR device_id = ?3)
+             WHERE end_ts > ?1 AND start_ts < ?2 AND (device_id = ?3 OR (?3 IS NULL AND device_id NOT IN (SELECT value FROM json_each(?4))))
              ORDER BY start_ts, id",
         )?;
-        let rows = stmt.query_map(params![from_ts, to_ts, device], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?;
+        let rows = stmt.query_map(
+            params![from_ts, to_ts, device, self.excluded_json()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .context("reading listening rows")
     }
@@ -895,12 +931,13 @@ impl Db {
     ) -> Result<Vec<(String, i64, i64)>> {
         let mut stmt = self.conn.prepare(
             "SELECT domain, start_ts, end_ts FROM domains
-             WHERE end_ts > ?1 AND start_ts < ?2 AND (?3 IS NULL OR device_id = ?3)
+             WHERE end_ts > ?1 AND start_ts < ?2 AND (device_id = ?3 OR (?3 IS NULL AND device_id NOT IN (SELECT value FROM json_each(?4))))
              ORDER BY start_ts, id",
         )?;
-        let rows = stmt.query_map(params![from_ts, to_ts, device], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?;
+        let rows = stmt.query_map(
+            params![from_ts, to_ts, device, self.excluded_json()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .context("reading site rows")
     }
@@ -1932,5 +1969,64 @@ mod listening_tests {
         assert_eq!(db.own_device_notes_uploaded().unwrap(), Some(own));
         // The notes live in sync_state, so the shared-lists query does not see them.
         assert!(db.remote_confs().unwrap().is_empty());
+    }
+    #[test]
+    fn hidden_and_deleted_devices_drop_out_of_all_devices_but_not_out_of_their_own_view() {
+        use crate::devices::{DeviceStatus, Removal};
+        use crate::syncdoc::{DayRows, DAY_SECS};
+        use std::collections::BTreeMap;
+        let db = Db::open_in_memory("mangrove").unwrap();
+        // Three devices each recorded an hour.
+        for dev in ["pixel", "old-phone", "gone"] {
+            let rows = DayRows {
+                intervals: vec![(0, 3600, "zen".into(), "1".into())],
+                listening: vec![(0, 3600, "spotify".into())],
+                domains: vec![(0, 3600, "example.com".into())],
+            };
+            db.replace_day(dev, 10, &rows).unwrap();
+        }
+        let day = |db: &Db, device: Option<&str>| {
+            db.intervals_between(0, 20 * DAY_SECS, device)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(day(&db, None), 3);
+
+        // pixel is a test device, old-phone was retired (keep), gone was deleted.
+        db.mark_test_device("pixel", true, 10).unwrap();
+        db.remove_device("old-phone", Removal::Keep, 11).unwrap();
+        db.remove_device("gone", Removal::Delete, 12).unwrap();
+        let rows = db.apply_device_choices(&BTreeMap::new()).unwrap();
+        let status = |n: &str| rows.iter().find(|r| r.name == n).unwrap().status;
+        assert_eq!(status("pixel"), DeviceStatus::Hidden);
+        // Only the retired device is counted: pixel is hidden and "gone" is deleted.
+        assert_eq!(day(&db, None), 1);
+        // Asking for a hidden device by name still shows it.
+        assert_eq!(day(&db, Some("pixel")), 1);
+
+        // Switching the test device on again brings it back into the totals.
+        let rows = db
+            .apply_device_choices(&BTreeMap::from([("pixel".to_string(), true)]))
+            .unwrap();
+        assert_eq!(
+            rows.iter().find(|r| r.name == "pixel").unwrap().status,
+            DeviceStatus::Shown
+        );
+        assert_eq!(day(&db, None), 2);
+        // Listening and site reads follow the same rule.
+        assert_eq!(
+            db.listening_between(0, 20 * DAY_SECS, None).unwrap().len(),
+            2
+        );
+        assert_eq!(db.domains_between(0, 20 * DAY_SECS, None).unwrap().len(), 2);
+        db.set_excluded_devices(vec!["pixel".into(), "old-phone".into(), "gone".into()]);
+        assert!(db
+            .listening_between(0, 20 * DAY_SECS, None)
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .domains_between(0, 20 * DAY_SECS, None)
+            .unwrap()
+            .is_empty());
     }
 }
