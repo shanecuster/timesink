@@ -173,6 +173,10 @@ fn run_interface(db: Db, mut map: AppMap) -> Result<()> {
     app.sync_note = read_sync_note(&db);
 
     // Restores the terminal even if drawing panics.
+    // Name the terminal tab "timesink" so it's easy to find among other tabs.
+    // Only the full-screen view gets here, so `export`, `backup` and `sync`
+    // leave the tab name alone.
+    crossterm::execute!(std::io::stdout(), crossterm::terminal::SetTitle("timesink"))?;
     let mut terminal = ratatui::init();
     let result = run(&mut terminal, &mut app, &db, &mut map);
     ratatui::restore();
