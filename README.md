@@ -1,8 +1,9 @@
 # timesink
 
 A screen-time monitor for Hyprland, built as a TUI project like tuxwire and zerohour.
-Work in progress: the collector and storage are done. The TUI, categories, exports and
-the Zen extension come in later steps.
+Work in progress: the collector, storage, terminal interface, categories, exports,
+CouchDB sync and the optional Zen/Firefox extension all work. The Android companion
+lives in [timesink-android](https://github.com/shanecuster/timesink-android).
 
 ## What it does
 
@@ -103,7 +104,10 @@ up yet, and reconnects if they go away. The database is
 - `crates/timesink-core`: data model, title parsing, privacy rules, presence, tracker, SQLite storage, and the views, periods and day totals every screen is built from. It has no terminal code, so the Android app can reuse it.
 - `crates/timesink-sync`: CouchDB sync (the logic and its HTTP client), also shared with the Android app.
 - `crates/timesink-daemon`: Hyprland, idle, logind and media watchers plus the `run` / `report` commands.
-- `contrib/`: the systemd user service and sync timer files, and example config files.
+- `crates/timesink-tui`: the terminal interface, installed as `timesink`, plus the `export` and `backup` commands.
+- `crates/timesink-zen`: the native messaging helper (`timesink-zen-host`) that writes website time reported by the browser extension.
+- `extension/`: the optional Zen / Firefox extension.
+- `contrib/`: the systemd user service and sync timer files, the sandbox and extension signing scripts, and example config files.
 
 ## Checks
 
@@ -404,3 +408,7 @@ colours keep your own order. Forgetting data on one computer removes its documen
 server, so it disappears from the others too. The database is backed up before the
 first run with the new format (`timesink.db.bak-v4`); take a restic backup before the
 first real sync.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
