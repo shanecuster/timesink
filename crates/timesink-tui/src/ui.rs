@@ -551,23 +551,25 @@ fn draw_today(frame: &mut Frame, area: Rect, app: &App) {
         .areas(area);
         draw_summary(frame, left, app, false);
         draw_sites_column(frame, middle, app);
-        draw_day_charts(frame, right, app);
+        draw_day_charts(frame, right, app, false);
     } else {
         let [left, right] =
             Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
                 .areas(area);
         draw_summary(frame, left, app, true);
-        draw_day_charts(frame, right, app);
+        // With no middle column, the devices panel goes under the day's numbers instead.
+        draw_day_charts(frame, right, app, true);
     }
 }
 
-/// The charts of the day: hours, the timeline strip and what was playing.
-fn draw_day_charts(frame: &mut Frame, area: Rect, app: &App) {
+/// The charts of the day (hours, the timeline strip, what was playing), then whatever room
+/// is left for the day's numbers and, when `with_devices`, the time per device.
+fn draw_day_charts(frame: &mut Frame, area: Rect, app: &App, with_devices: bool) {
     // The listening and timeline panels are fixed; the hourly chart gets the rest, up to a
     // limit, so a quiet day does not turn into two giant bars.
     let fixed = 5 + 4;
     let hours_h = area.height.saturating_sub(fixed).clamp(8, HOURLY_MAX_H);
-    let [hours, timeline, listening, _spare] = Layout::vertical([
+    let [hours, timeline, listening, spare] = Layout::vertical([
         Constraint::Length(hours_h),
         Constraint::Length(5),
         Constraint::Length(4),
@@ -577,10 +579,122 @@ fn draw_day_charts(frame: &mut Frame, area: Rect, app: &App) {
     draw_hourly(frame, hours, app);
     draw_timeline(frame, timeline, app);
     draw_listening(frame, listening, app);
+
+    // The spare room: the day's numbers first, then the devices if they fit too.
+    let devices_h = if with_devices {
+        devices_panel_height(app)
+    } else {
+        0
+    };
+    let [stats_area, devices_area] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(devices_h)]).areas(spare);
+    // Not worth drawing when there is not room for a title and a couple of lines.
+    if stats_area.height >= 4 {
+        draw_day_stats(frame, stats_area, app);
+    }
+    if devices_h > 0 && devices_area.height >= devices_h {
+        draw_devices(frame, devices_area, app);
+    }
+}
+
+/// How tall the Devices panel is: a row per device and the border, or 0 when it would
+/// only repeat one device.
+fn devices_panel_height(app: &App) -> u16 {
+    if app.snapshot.devices.len() < 2 {
+        0
+    } else {
+        (app.snapshot.devices.len() as u16 + 2).min(8)
+    }
+}
+
+/// How much a number differs from another, like `+12m 00s` or `-3m 10s`.
+fn fmt_signed(secs: i64) -> String {
+    format!(
+        "{}{}",
+        if secs < 0 { "-" } else { "+" },
+        fmt_duration(secs.abs())
+    )
+}
+
+/// Seconds after midnight as a clock time, like `09:05`.
+fn fmt_clock(secs: i64) -> String {
+    format!("{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60)
+}
+
+/// The day's numbers: first and last activity, the longest stretch, the busiest hour and how
+/// today compares with yesterday and the week before.
+fn draw_day_stats(frame: &mut Frame, area: Rect, app: &App) {
+    let stats = app.snapshot.day_stats();
+    // One line: a muted label, then the value.
+    let row = |label: &str, value: String| {
+        Line::from(vec![
+            Span::styled(format!(" {label:<16}"), app.muted()),
+            Span::raw(value),
+        ])
+    };
+    let mut lines: Vec<Line> = Vec::new();
+    if let (Some(first), Some(last)) = (stats.first, stats.last) {
+        lines.push(row(
+            "first to last",
+            format!("{} - {}", fmt_clock(first), fmt_clock(last)),
+        ));
+        lines.push(row("longest stretch", fmt_duration(stats.longest_stretch)));
+        if let Some((hour, secs)) = stats.busiest_hour {
+            lines.push(row(
+                "busiest hour",
+                format!("{:02}:00 ({})", hour, fmt_duration(secs)),
+            ));
+        }
+        lines.push(row("active hours", format!("{} of 24", stats.active_hours)));
+    } else {
+        lines.push(Line::styled("  nothing recorded yet", app.muted()));
+    }
+    if let Some(diff) = stats.vs_yesterday {
+        lines.push(row("vs yesterday", fmt_signed(diff)));
+    }
+    if let Some(average) = stats.week_average {
+        lines.push(row("7-day average", fmt_duration(average)));
+    }
+    frame.render_widget(Paragraph::new(lines).block(app.block(" The day ")), area);
+}
+
+/// Active time per device for the period, as bars in the category colours' track style.
+fn draw_devices(frame: &mut Frame, area: Rect, app: &App) {
+    let devices = &app.snapshot.devices;
+    let max = devices.iter().map(|d| d.1).max().unwrap_or(1).max(1);
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let rows = area.height.saturating_sub(2) as usize;
+    // Wide enough for the longest device name (up to 18), so names are not cut short.
+    let name_w = devices
+        .iter()
+        .map(|d| d.0.chars().count())
+        .max()
+        .unwrap_or(8)
+        .clamp(8, 18);
+    let lines: Vec<Line> = devices
+        .iter()
+        .take(rows)
+        .map(|(name, secs)| {
+            bar_line(
+                name,
+                *secs,
+                max,
+                inner_w,
+                tc(app.theme.accent),
+                name_w,
+                tc(app.theme.border),
+            )
+        })
+        .collect();
+    frame.render_widget(
+        Paragraph::new(lines).block(app.block(" Devices · by time ")),
+        area,
+    );
 }
 
 /// The middle column on a wide screen: website categories above the sites, sharing the
-/// whole column (so a long list of sites is no longer cut off at nine rows).
+/// column's height (so a long list of sites is no longer cut off at nine rows), and the time
+/// per device at the bottom when there is more than one device.
 fn draw_sites_column(frame: &mut Frame, area: Rect, app: &App) {
     let site_cats = app.site_category_totals();
     let cats_h = if site_cats.is_empty() {
@@ -588,12 +702,26 @@ fn draw_sites_column(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         (site_cats.len() as u16 + 2).clamp(4, 9)
     };
-    let [cats_area, sites_area] =
-        Layout::vertical([Constraint::Length(cats_h), Constraint::Min(4)]).areas(area);
+    // Only when the sites keep at least a few rows of their own.
+    let devices_h = devices_panel_height(app).min(area.height.saturating_sub(cats_h + 6));
+    let devices_h = if devices_h >= devices_panel_height(app) {
+        devices_h
+    } else {
+        0
+    };
+    let [cats_area, sites_area, devices_area] = Layout::vertical([
+        Constraint::Length(cats_h),
+        Constraint::Min(4),
+        Constraint::Length(devices_h),
+    ])
+    .areas(area);
     if cats_h > 0 {
         draw_site_categories(frame, cats_area, app, &site_cats);
     }
     draw_sites(frame, sites_area, app);
+    if devices_h > 0 {
+        draw_devices(frame, devices_area, app);
+    }
 }
 
 /// 7 days or longer: the heatmap (or monthly bars) on the left, summaries on the right.
@@ -2400,5 +2528,51 @@ mod tests {
         for view in View::ALL {
             println!("{}", render(&sample_app(view), 120, 36));
         }
+    }
+
+    #[test]
+    fn the_day_panel_and_the_devices_panel_fill_a_wide_tall_screen() {
+        let mut app = app_with_sites();
+        app.snapshot.devices = vec![("mangrove".into(), 3600), ("pixel-11-pro-fold".into(), 900)];
+        let screen = render(&app, 170, 50);
+        assert!(screen.contains(" The day "), "{screen}");
+        assert!(screen.contains("Devices"), "{screen}");
+        assert!(screen.contains("pixel-11-pro-fold"), "{screen}");
+        // Devices sit under the sites in the middle column, the day's numbers on the right.
+        let (_, dev_col) = find_on_screen(&screen, "Devices").unwrap();
+        let (_, day_col) = find_on_screen(&screen, " The day ").unwrap();
+        assert!(dev_col < day_col, "{screen}");
+    }
+
+    #[test]
+    fn one_device_gets_no_devices_panel() {
+        let mut app = app_with_sites();
+        app.snapshot.devices = vec![("mangrove".into(), 3600)];
+        assert!(!render(&app, 170, 50).contains("Devices"));
+    }
+
+    #[test]
+    fn the_narrow_layout_puts_the_devices_under_the_day_charts() {
+        let mut app = sample_app(View::Today);
+        app.snapshot.devices = vec![("mangrove".into(), 3600), ("phone".into(), 900)];
+        let screen = render(&app, 120, 60);
+        assert!(screen.contains("Devices"), "{screen}");
+    }
+
+    #[test]
+    fn a_small_terminal_still_draws_without_the_extra_panels() {
+        let mut app = app_with_sites();
+        app.snapshot.devices = vec![("a".into(), 60), ("b".into(), 30)];
+        // Nothing may panic however little room there is.
+        for (w, h) in [(80, 24), (100, 30), (140, 30), (200, 40), (60, 15)] {
+            render(&app, w, h);
+        }
+    }
+
+    #[test]
+    fn durations_and_times_are_shown_with_a_sign_and_a_clock() {
+        assert_eq!(fmt_clock(9 * 3600 + 5 * 60), "09:05");
+        assert!(fmt_signed(-190).starts_with('-'));
+        assert!(fmt_signed(190).starts_with('+'));
     }
 }
