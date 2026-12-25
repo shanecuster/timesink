@@ -1413,10 +1413,21 @@ fn draw_range_left_extras(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         0
     };
-    let [daily, row] =
+    let [daily, rest] =
         Layout::vertical([Constraint::Length(daily_h), Constraint::Min(0)]).areas(area);
     if daily_h > 0 {
         draw_daily_bars(frame, daily, app);
+    }
+    // The comparison with the period before comes ahead of the weekday and hour charts.
+    let compare_h = if app.snapshot.previous.is_some() && rest.height >= 7 {
+        compare_height(app).min(rest.height)
+    } else {
+        0
+    };
+    let [compare, row] =
+        Layout::vertical([Constraint::Length(compare_h), Constraint::Min(0)]).areas(rest);
+    if compare_h > 0 {
+        draw_comparison(frame, compare, app);
     }
     if row.height >= 9 {
         let row = Rect {
@@ -1460,6 +1471,135 @@ fn draw_range_right_extras(frame: &mut Frame, area: Rect, app: &App) {
     if days.height >= 5 {
         draw_busiest_days(frame, days, app);
     }
+}
+
+/// Rows of the comparison: (category, this period, the period before), most time first.
+fn comparison_rows(app: &App) -> Vec<(String, i64, i64)> {
+    let snap = &app.snapshot;
+    let Some(previous) = &snap.previous else {
+        return Vec::new();
+    };
+    let find = |list: &[(String, i64)], name: &str| {
+        list.iter().find(|c| c.0 == name).map(|c| c.1).unwrap_or(0)
+    };
+    let mut names: Vec<&String> = snap.categories.iter().map(|c| &c.0).collect();
+    for (name, _) in &previous.categories {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let mut rows: Vec<(String, i64, i64)> = names
+        .into_iter()
+        .map(|n| {
+            (
+                n.clone(),
+                find(&snap.categories, n),
+                find(&previous.categories, n),
+            )
+        })
+        .collect();
+    rows.sort_by(|a, b| b.1.max(b.2).cmp(&a.1.max(a.2)).then(a.0.cmp(&b.0)));
+    rows
+}
+
+/// Rows the comparison panel wants: three summary lines, up to six categories and the border.
+fn compare_height(app: &App) -> u16 {
+    3 + comparison_rows(app).len().min(6) as u16 + 2
+}
+
+/// A change as text with an arrow: `▲ +1h 05m (+12%)`, or `•` when nothing moved.
+fn change_text(now: i64, before: i64) -> (String, bool) {
+    let diff = now - before;
+    if diff == 0 {
+        return ("• no change".to_string(), false);
+    }
+    let arrow = if diff > 0 { "▲" } else { "▼" };
+    let percent = if before > 0 {
+        format!(" ({:+}%)", diff * 100 / before)
+    } else {
+        String::new()
+    };
+    (format!("{arrow} {}{percent}", fmt_signed(diff)), diff > 0)
+}
+
+/// This period against the one just before it: totals, active days, the average per active
+/// day, and how each category changed.
+fn draw_comparison(frame: &mut Frame, area: Rect, app: &App) {
+    let snap = &app.snapshot;
+    let Some(previous) = &snap.previous else {
+        return;
+    };
+    let title = match snap.view {
+        View::Week | View::Month => {
+            let n = snap.range.last - snap.range.first + 1;
+            format!(" The last {n} days against the {n} before ")
+        }
+        View::CalWeek => " This week against last week ".to_string(),
+        _ => " This period against the one before ".to_string(),
+    };
+    let this_active = snap.days.iter().filter(|d| d.total > 0).count() as i64;
+    let per_day = |total: i64, active: i64| total / active.max(1);
+    let styled = |text: String, up: bool| {
+        Span::styled(
+            text,
+            if up {
+                Style::default().fg(tc(app.theme.accent))
+            } else {
+                app.muted()
+            },
+        )
+    };
+    let mut lines: Vec<Line> = Vec::new();
+    // "label   this period   before   change"
+    let summary = |label: &str, now: String, before: String, change: Option<(String, bool)>| {
+        let mut spans = vec![
+            Span::styled(format!(" {label:<16}"), app.muted()),
+            Span::raw(format!("{now:>9}")),
+            Span::styled(format!("  before {before:>9}  "), app.muted()),
+        ];
+        if let Some((text, up)) = change {
+            spans.push(styled(text, up));
+        }
+        Line::from(spans)
+    };
+    lines.push(summary(
+        "active time",
+        fmt_duration(snap.total),
+        fmt_duration(previous.total),
+        Some(change_text(snap.total, previous.total)),
+    ));
+    lines.push(summary(
+        "active days",
+        this_active.to_string(),
+        previous.active_days.to_string(),
+        None,
+    ));
+    let (now_avg, before_avg) = (
+        per_day(snap.total, this_active),
+        per_day(previous.total, previous.active_days),
+    );
+    lines.push(summary(
+        "per active day",
+        fmt_duration(now_avg),
+        fmt_duration(before_avg),
+        Some(change_text(now_avg, before_avg)),
+    ));
+    let room = area.height.saturating_sub(2) as usize - lines.len().min(area.height as usize - 2);
+    for (name, now, before) in comparison_rows(app).into_iter().take(room) {
+        let (text, up) = change_text(now, before);
+        lines.push(Line::from(vec![
+            Span::raw(" "),
+            Span::styled("■ ", Style::default().fg(app.color_of(&name))),
+            Span::raw(format!("{name:<14}")),
+            Span::raw(format!("{:>9}", fmt_duration(now))),
+            Span::styled(
+                format!("  before {:>9}  ", fmt_duration(before)),
+                app.muted(),
+            ),
+            styled(text, up),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(lines).block(app.block(title.as_str())), area);
 }
 
 /// One column per day of the period, today in the accent colour, a time label on top when
@@ -3708,5 +3848,34 @@ mod tests {
             let wanted = format!("{:?}", app.color_of(category));
             assert!(colours.contains(&wanted), "no {category} colour on screen");
         }
+    }
+
+    #[test]
+    fn the_week_view_compares_with_the_week_before() {
+        let mut app = sample_app(View::Week);
+        app.snapshot.previous = Some(timesink_core::data::Previous {
+            range: timesink_core::period::Range::new(1, 7),
+            total: app.snapshot.total / 2,
+            active_days: 5,
+            categories: vec![("Browser".into(), 1000), ("Music".into(), 300)],
+        });
+        let screen = render(&app, 170, 70);
+        assert!(screen.contains("against the 7 before"), "{screen}");
+        assert!(screen.contains("active time"), "{screen}");
+        assert!(screen.contains("▲"), "{screen}");
+        // A category that only the earlier period had shows as a drop to nothing.
+        assert!(screen.contains("Music"), "{screen}");
+        // No previous period, no panel.
+        app.snapshot.previous = None;
+        assert!(!render(&app, 170, 70).contains("against the"));
+    }
+
+    #[test]
+    fn changes_are_signed_and_say_when_nothing_moved() {
+        assert_eq!(change_text(110, 100).0, "▲ +10s (+10%)");
+        assert!(change_text(50, 100).0.starts_with("▼ -"));
+        assert_eq!(change_text(5, 5), ("• no change".to_string(), false));
+        // No percentage when there was nothing before to compare with.
+        assert!(!change_text(60, 0).0.contains('%'));
     }
 }
