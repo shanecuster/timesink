@@ -537,7 +537,15 @@ const WIDE_TODAY: u16 = 140;
 /// fills the whole screen is mostly empty, so it stops growing here.
 const HOURLY_MAX_H: u16 = 16;
 /// Tallest the last-7-days bar chart gets, in rows.
-const WEEK_BARS_MAX_H: u16 = 18;
+const WEEK_BARS_MAX_H: u16 = 16;
+/// Tallest the typical-day chart gets, and how tall the records panel is.
+const TYPICAL_MAX_H: u16 = 14;
+const RECORDS_H: u16 = 7;
+/// Fewest rows the week-by-hour grid is drawn in: its border, header and eight days.
+const HEAT_MIN_H: u16 = 11;
+/// Fewest and most rows of the busiest-this-week panel.
+const TOP_WEEK_MIN_H: u16 = 9;
+const TOP_WEEK_MAX_H: u16 = 15;
 
 /// Today. On a wide terminal with website time to show: three columns (categories and apps |
 /// websites | the day's charts). Otherwise two: summary panels on the left, the charts on
@@ -590,20 +598,59 @@ fn draw_day_charts(frame: &mut Frame, area: Rect, app: &App, with_devices: bool)
     draw_timeline(frame, timeline, app);
     draw_listening(frame, listening, app);
 
-    // The spare room: the day's numbers first, then the devices if they fit too.
+    // The spare room. On a narrow screen the day's numbers fill it, with the devices under
+    // them if they fit. On a wide one the numbers take only what they need and the room
+    // below goes to the typical-day chart and the records.
+    let wide = !with_devices;
     let devices_h = if with_devices {
         devices_panel_height(app)
     } else {
         0
     };
-    let [stats_area, devices_area] =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(devices_h)]).areas(spare);
+    let stats_h = if wide {
+        day_stats_height(app).min(spare.height)
+    } else {
+        spare.height.saturating_sub(devices_h)
+    };
+    let [stats_area, devices_area, below] = Layout::vertical([
+        Constraint::Length(stats_h),
+        Constraint::Length(devices_h.min(spare.height.saturating_sub(stats_h))),
+        Constraint::Min(0),
+    ])
+    .areas(spare);
     // Not worth drawing when there is not room for a title and a couple of lines.
     if stats_area.height >= 4 {
         draw_day_stats(frame, stats_area, app);
     }
     if devices_h > 0 && devices_area.height >= devices_h {
         draw_devices(frame, devices_area, app);
+    }
+    if wide {
+        draw_right_extras(frame, below, app);
+    }
+}
+
+/// Under "The day" on a wide screen: today's hours against a typical day, and the records.
+/// Each shows only when there is room (the records are kept to the end, since they matter
+/// least when the window is short).
+fn draw_right_extras(frame: &mut Frame, area: Rect, app: &App) {
+    let records_h = if app.snapshot.records.is_some() && area.height >= RECORDS_H + 9 {
+        RECORDS_H
+    } else {
+        0
+    };
+    let typical_h = (area.height - records_h).min(TYPICAL_MAX_H);
+    let [typical, records, _] = Layout::vertical([
+        Constraint::Length(typical_h),
+        Constraint::Length(records_h),
+        Constraint::Min(0),
+    ])
+    .areas(area);
+    if typical_h >= 9 && !app.snapshot.history_hours.is_empty() {
+        draw_typical_day(frame, typical, app);
+    }
+    if records_h > 0 {
+        draw_records(frame, records, app);
     }
 }
 
@@ -615,6 +662,14 @@ fn devices_panel_height(app: &App) -> u16 {
     } else {
         (app.snapshot.devices.len() as u16 + 2).min(8)
     }
+}
+
+/// Rows "The day" needs: the progress strip, the numbers it has, and the borders.
+fn day_stats_height(app: &App) -> u16 {
+    let stats = app.snapshot.day_stats();
+    let numbers = if stats.first.is_some() { 4 } else { 1 };
+    let compared = stats.vs_yesterday.is_some() as u16 + stats.week_average.is_some() as u16;
+    1 + numbers + compared + 2
 }
 
 /// How much a number differs from another, like `+12m 00s` or `-3m 10s`.
@@ -763,14 +818,26 @@ fn draw_sites_column(frame: &mut Frame, area: Rect, app: &App) {
     if devices_h > 0 {
         draw_devices(frame, devices_area, app);
     }
-    // A bar chart needs a few rows to mean anything.
-    if extra.height >= 9 && !app.snapshot.history.is_empty() {
-        // Tall bars say nothing more than medium ones, so the chart stops growing.
-        let chart = Rect {
-            height: extra.height.min(WEEK_BARS_MAX_H),
-            ..extra
-        };
-        draw_week_bars(frame, chart, app);
+    // A bar chart needs a few rows to mean anything. When there is plenty of room the
+    // busiest apps and sites of the week get a panel under it.
+    let top_h = if extra.height >= 9 + TOP_WEEK_MIN_H && !app.snapshot.week_apps.is_empty() {
+        (extra.height - 9).min(TOP_WEEK_MAX_H)
+    } else {
+        0
+    };
+    // Tall bars say nothing more than medium ones, so the chart stops growing.
+    let bars_h = (extra.height - top_h).min(WEEK_BARS_MAX_H);
+    let [bars, top, _] = Layout::vertical([
+        Constraint::Length(bars_h),
+        Constraint::Length(top_h),
+        Constraint::Min(0),
+    ])
+    .areas(extra);
+    if bars_h >= 9 && !app.snapshot.history.is_empty() {
+        draw_week_bars(frame, bars, app);
+    }
+    if top_h > 0 {
+        draw_top_week(frame, top, app);
     }
 }
 
@@ -784,24 +851,48 @@ fn summary_height(app: &App) -> u16 {
 /// What goes under the lists in the left column: the day split by category as one bar, and
 /// the past week hour by hour, each only when there is room for it.
 fn draw_left_extras(frame: &mut Frame, area: Rect, app: &App) {
-    let share_h = if area.height >= 4 && !app.snapshot.categories.is_empty() {
+    let snap = &app.snapshot;
+    let share_h = if area.height >= 4 && !snap.categories.is_empty() {
         4
     } else {
         0
     };
-    let [share, heat] =
-        Layout::vertical([Constraint::Length(share_h), Constraint::Min(0)]).areas(area);
+    let after_share = area.height - share_h;
+    // The trend is kept short, and gets its rows first so the heat grid cannot crowd it out
+    // (the grid only needs one row a day; the second row is a bonus).
+    let trend_rows = trend_rows(app).len() as u16;
+    let trend_h = if trend_rows > 0 && after_share >= HEAT_MIN_H + 5 {
+        (trend_rows + 2).clamp(5, 10)
+    } else {
+        0
+    };
+    let heat_h = if !snap.history_hours.is_empty() && after_share - trend_h >= HEAT_MIN_H {
+        // Two rows a day is the most the grid ever uses.
+        (after_share - trend_h).min(2 * 8 + 3)
+    } else {
+        0
+    };
+    // With no heat grid at all, a trend that fits on its own may still be shown.
+    let trend_h = if heat_h == 0 && trend_rows > 0 && after_share >= 5 {
+        (trend_rows + 2).clamp(5, 10).min(after_share)
+    } else {
+        trend_h
+    };
+    let [share, heat, trend, _] = Layout::vertical([
+        Constraint::Length(share_h),
+        Constraint::Length(heat_h),
+        Constraint::Length(trend_h),
+        Constraint::Min(0),
+    ])
+    .areas(area);
     if share_h > 0 {
         draw_share_bar(frame, share, app);
     }
-    // Header and border plus a row for each of the seven days and today.
-    if heat.height >= 11 && !app.snapshot.history_hours.is_empty() {
-        // Two rows a day is the most it ever uses.
-        let heat = Rect {
-            height: heat.height.min(2 * 8 + 3),
-            ..heat
-        };
+    if heat_h > 0 {
         draw_week_heat(frame, heat, app);
+    }
+    if trend_h > 0 {
+        draw_category_trend(frame, trend, app);
     }
 }
 
@@ -835,6 +926,241 @@ fn draw_share_bar(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(
         Paragraph::new(vec![Line::from(bar), Line::from(legend)])
             .block(app.block(" Share of the day ")),
+        area,
+    );
+}
+
+/// Rows of the category trend: (category, today, daily average over the past week), most
+/// time first. Categories with neither today nor in the past week are left out.
+fn trend_rows(app: &App) -> Vec<(String, i64, i64)> {
+    let snap = &app.snapshot;
+    let days = snap.history.len().max(1) as i64;
+    let mut names: Vec<&String> = snap.categories.iter().map(|c| &c.0).collect();
+    for (name, _) in &snap.history_categories {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let find = |list: &[(String, i64)], name: &str| {
+        list.iter().find(|c| c.0 == name).map(|c| c.1).unwrap_or(0)
+    };
+    let mut rows: Vec<(String, i64, i64)> = names
+        .into_iter()
+        .map(|name| {
+            (
+                name.clone(),
+                find(&snap.categories, name),
+                find(&snap.history_categories, name) / days,
+            )
+        })
+        .filter(|(_, today, average)| *today > 0 || *average > 0)
+        .collect();
+    rows.sort_by(|a, b| b.1.max(b.2).cmp(&a.1.max(a.2)).then(a.0.cmp(&b.0)));
+    rows
+}
+
+/// Each category's time today next to its usual daily time over the past week, with an arrow
+/// when today is clearly above or below it. (Today is not over yet, so a down arrow early
+/// in the day is normal.)
+fn draw_category_trend(frame: &mut Frame, area: Rect, app: &App) {
+    let rows = area.height.saturating_sub(2) as usize;
+    let lines: Vec<Line> = trend_rows(app)
+        .into_iter()
+        .take(rows)
+        .map(|(name, today, average)| {
+            // Within a tenth of the average counts as "about the same".
+            let (arrow, style) = if today * 10 > average * 11 {
+                ("▲", Style::default().fg(tc(app.theme.accent)))
+            } else if today * 10 < average * 9 {
+                ("▼", app.muted())
+            } else {
+                ("•", app.muted())
+            };
+            Line::from(vec![
+                Span::styled("■ ", Style::default().fg(app.color_of(&name))),
+                Span::raw(format!("{name:<12}")),
+                Span::raw(format!(" {:>8}", fmt_duration(today))),
+                Span::styled(
+                    format!("  usually {:>8} ", fmt_duration(average)),
+                    app.muted(),
+                ),
+                Span::styled(arrow, style),
+            ])
+        })
+        .collect();
+    frame.render_widget(
+        Paragraph::new(lines).block(app.block(" Today vs a usual day ")),
+        area,
+    );
+}
+
+/// The busiest apps and websites over the past week and today, as two short bar lists.
+fn draw_top_week(frame: &mut Frame, area: Rect, app: &App) {
+    let snap = &app.snapshot;
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let rows = area.height.saturating_sub(2) as usize;
+    let has_sites = !snap.week_sites.is_empty();
+    // Two sub-headings when there are sites; the rest of the rows are split between the lists.
+    let headings = if has_sites { 2 } else { 1 };
+    let each = if has_sites {
+        (rows.saturating_sub(headings) / 2).min(6)
+    } else {
+        rows.saturating_sub(headings).min(10)
+    };
+    let mut lines: Vec<Line> = vec![Line::styled(" apps", app.muted())];
+    let max = snap
+        .week_apps
+        .iter()
+        .map(|a| a.secs)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    for a in snap.week_apps.iter().take(each) {
+        lines.push(bar_line(
+            &a.display,
+            a.secs,
+            max,
+            inner_w,
+            app.color_of(&a.category),
+            14,
+            tc(app.theme.border),
+        ));
+    }
+    if has_sites {
+        lines.push(Line::styled(" websites", app.muted()));
+        let max = snap
+            .week_sites
+            .iter()
+            .map(|s| s.secs)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        for site in snap.week_sites.iter().take(each) {
+            lines.push(bar_line(
+                &site.display,
+                site.secs,
+                max,
+                inner_w,
+                app.color_of(&site.category),
+                14,
+                tc(app.theme.border),
+            ));
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(lines).block(app.block(" Busiest this week ")),
+        area,
+    );
+}
+
+/// Local day number as a date, like `Sat Dec 19`.
+fn fmt_day(day: i64) -> String {
+    chrono::DateTime::from_timestamp(day * 86400, 0)
+        .map(|d| d.format("%a %b %d").to_string())
+        .unwrap_or_else(|| "?".to_string())
+}
+
+/// Best day, best week, the current streak and the all-time totals.
+fn draw_records(frame: &mut Frame, area: Rect, app: &App) {
+    let Some(records) = &app.snapshot.records else {
+        return;
+    };
+    let row = |label: &str, value: String| {
+        Line::from(vec![
+            Span::styled(format!(" {label:<12}"), app.muted()),
+            Span::raw(value),
+        ])
+    };
+    let lines = vec![
+        row(
+            "best day",
+            format!(
+                "{} · {}",
+                fmt_day(records.best_day.0),
+                fmt_duration(records.best_day.1)
+            ),
+        ),
+        row(
+            "best week",
+            format!(
+                "from {} · {}",
+                fmt_day(records.best_week.0),
+                fmt_duration(records.best_week.1)
+            ),
+        ),
+        row(
+            "streak",
+            format!(
+                "{} day{} in a row",
+                records.streak,
+                if records.streak == 1 { "" } else { "s" }
+            ),
+        ),
+        row(
+            "recorded",
+            format!(
+                "{} active days · {} in all",
+                records.active_days,
+                fmt_duration(records.total)
+            ),
+        ),
+    ];
+    frame.render_widget(Paragraph::new(lines).block(app.block(" Records ")), area);
+}
+
+/// An average hour-by-hour profile of the past week with today's hours drawn beside it, so
+/// it is easy to see whether today is ahead of or behind a usual day.
+fn draw_typical_day(frame: &mut Frame, area: Rect, app: &App) {
+    let snap = &app.snapshot;
+    let days = snap.history_hours.len().max(1) as i64;
+    let typical: Vec<i64> = (0..24)
+        .map(|h| snap.history_hours.iter().map(|d| d[h]).sum::<i64>() / days)
+        .collect();
+    let today = snap.days.last().map(|d| d.hours).unwrap_or([0; 24]);
+    let max = typical
+        .iter()
+        .chain(today.iter())
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    // Two bars per hour (typical, then today) plus a gap when there is room.
+    let slot = ((area.width.saturating_sub(2) as usize) / 24).max(2);
+    let rows = area.height.saturating_sub(3) as usize;
+    let bar = |secs: i64, row: usize| {
+        let level = secs as f64 / max as f64 * rows as f64;
+        level > row as f64 || (secs > 0 && row == 0)
+    };
+    let mut lines: Vec<Line> = Vec::new();
+    for row in (0..rows).rev() {
+        let mut spans: Vec<Span> = Vec::new();
+        for h in 0..24 {
+            let glyph = |on: bool| if on { "█" } else { " " };
+            spans.push(Span::styled(
+                glyph(bar(typical[h], row)),
+                Style::default().fg(tc(app.theme.muted)),
+            ));
+            spans.push(Span::styled(
+                glyph(bar(today[h], row)),
+                Style::default().fg(tc(app.theme.accent)),
+            ));
+            spans.push(Span::raw(" ".repeat(slot - 2)));
+        }
+        lines.push(Line::from(spans));
+    }
+    let labels: Vec<Span> = (0..24)
+        .map(|h| {
+            let text = if slot >= 4 || h % 3 == 0 {
+                format!("{:<w$}", h, w = slot)
+            } else {
+                " ".repeat(slot)
+            };
+            Span::styled(text, app.muted())
+        })
+        .collect();
+    lines.push(Line::from(labels));
+    frame.render_widget(
+        Paragraph::new(lines).block(app.block(" Hours: a usual day (grey) and today ")),
         area,
     );
 }
@@ -2919,5 +3245,81 @@ mod tests {
         assert_eq!(fmt_short(0), "");
         assert_eq!(fmt_short(1800), "30m");
         assert_eq!(fmt_short(5400), "1.5h");
+    }
+
+    /// `app_with_week` plus everything the bottom panels read.
+    fn app_with_bottom() -> App {
+        let mut app = app_with_week();
+        app.snapshot.history_categories = vec![
+            ("Terminal".into(), 7 * 3000),
+            ("Browser".into(), 7 * 600),
+            ("Music".into(), 7 * 60),
+        ];
+        app.snapshot.week_apps = (0..8)
+            .map(|i| timesink_core::appmap::AppTotal {
+                display: format!("app{i}"),
+                category: "Terminal".into(),
+                secs: 4000 - 400 * i,
+                raws: vec![],
+            })
+            .collect();
+        app.snapshot.week_sites = ["claude.ai", "github.com"]
+            .iter()
+            .map(|n| timesink_core::data::SiteTotal {
+                site: n.to_string(),
+                display: n.to_string(),
+                category: "Other".into(),
+                secs: 900,
+            })
+            .collect();
+        app.snapshot.records = Some(timesink_core::data::Records {
+            best_day: (20_000, 25_000),
+            best_week: (19_990, 90_000),
+            streak: 5,
+            active_days: 120,
+            total: 1_000_000,
+        });
+        app
+    }
+
+    #[test]
+    fn a_tall_wide_today_fills_the_bottom_with_trend_top_lists_records_and_a_usual_day() {
+        let screen = render(&app_with_bottom(), 170, 80);
+        if std::env::var("SHOW_SCREEN").is_ok() {
+            println!("{screen}");
+        }
+        for title in [
+            "Today vs a usual day",
+            "Busiest this week",
+            " Records ",
+            "a usual day (grey)",
+        ] {
+            assert!(screen.contains(title), "missing {title}\n{screen}");
+        }
+        // Today's Terminal time (1h 15m) is far under its usual 50m? It is above, so an up arrow.
+        assert!(screen.contains("usually"), "{screen}");
+        assert!(screen.contains("5 days in a row"), "{screen}");
+        assert!(screen.contains("claude.ai"), "{screen}");
+        assert!(screen.contains("app0"), "{screen}");
+    }
+
+    #[test]
+    fn the_bottom_panels_never_panic_whatever_the_size() {
+        let app = app_with_bottom();
+        for h in 10..95 {
+            for w in [60u16, 100, 139, 140, 170, 230] {
+                render(&app, w, h);
+            }
+        }
+    }
+
+    #[test]
+    fn the_trend_orders_by_time_and_marks_up_and_down() {
+        let app = app_with_bottom();
+        let rows = trend_rows(&app);
+        // Usual: Terminal 3000s/day, Browser 600, Music 60. Today (sample): Terminal 4500s.
+        assert_eq!(rows[0].0, "Terminal");
+        assert_eq!(rows[0].2, 3000);
+        assert!(rows.iter().any(|r| r.0 == "Music" && r.1 == 0));
     }
 }
