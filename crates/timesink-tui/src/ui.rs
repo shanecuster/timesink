@@ -924,8 +924,13 @@ fn draw_share_bar(frame: &mut Frame, area: Rect, app: &App) {
         legend.push(Span::styled(format!("{name} {percent}%  "), app.muted()));
     }
     frame.render_widget(
-        Paragraph::new(vec![Line::from(bar), Line::from(legend)])
-            .block(app.block(" Share of the day ")),
+        Paragraph::new(vec![Line::from(bar), Line::from(legend)]).block(app.block(
+            if snap.view == View::Today {
+                " Share of the day "
+            } else {
+                " Share of the period "
+            },
+        )),
         area,
     );
 }
@@ -1337,8 +1342,25 @@ fn draw_week_heat(frame: &mut Frame, area: Rect, app: &App) {
 fn draw_range(frame: &mut Frame, area: Rect, app: &App) {
     let [left, right] =
         Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)]).areas(area);
-    let [map_area, listening_area] =
-        Layout::vertical([Constraint::Min(6), Constraint::Length(4)]).areas(left);
+    let wide = area.width >= WIDE_TODAY;
+    // On a wide screen the heatmap or months list is only as tall as its rows, and the room
+    // under it goes to the extra charts. Otherwise it fills the column as before.
+    let map_h = if wide {
+        let rows = if app.snapshot.by_month() {
+            app.snapshot.months.len()
+        } else {
+            app.snapshot.days.len() + 1
+        } as u16;
+        (rows + 2).max(6).min(left.height.saturating_sub(4))
+    } else {
+        left.height.saturating_sub(4)
+    };
+    let [map_area, listening_area, extras] = Layout::vertical([
+        Constraint::Length(map_h.max(6).min(left.height.saturating_sub(4))),
+        Constraint::Length(4),
+        Constraint::Min(0),
+    ])
+    .areas(left);
     // Too many days to list for a year or longer, so those views sum up by month instead.
     if app.snapshot.by_month() {
         draw_months(frame, map_area, app);
@@ -1346,7 +1368,284 @@ fn draw_range(frame: &mut Frame, area: Rect, app: &App) {
         draw_heatmap(frame, map_area, app);
     }
     draw_listening(frame, listening_area, app);
-    draw_summary(frame, right, app, true);
+    if !wide {
+        draw_summary(frame, right, app, true);
+        return;
+    }
+    draw_range_left_extras(frame, extras, app);
+    // The lists take only the rows they need; the visuals go underneath.
+    let needed = summary_height(app) + site_panels_height(app);
+    let [lists, below] = Layout::vertical([
+        Constraint::Length(needed.min(right.height)),
+        Constraint::Min(0),
+    ])
+    .areas(right);
+    draw_summary(frame, lists, app, true);
+    draw_range_right_extras(frame, below, app);
+}
+
+/// Rows the website category and site panels take in `draw_summary` (0 with no site time).
+fn site_panels_height(app: &App) -> u16 {
+    let sites = if app.snapshot.sites.is_empty() {
+        0
+    } else {
+        (app.snapshot.sites.len() as u16 + 2).clamp(4, 9)
+    };
+    let cats = app.site_category_totals();
+    let cats_h = if cats.is_empty() {
+        0
+    } else {
+        (cats.len() as u16 + 2).clamp(4, 7)
+    };
+    sites + cats_h
+}
+
+/// Under the heatmap on a wide screen: a column per day, then the average per weekday and
+/// the average per hour side by side. Each shows only when it fits.
+fn draw_range_left_extras(frame: &mut Frame, area: Rect, app: &App) {
+    let days = &app.snapshot.days;
+    if days.is_empty() {
+        return;
+    }
+    // One column per day only makes sense while the days still fit side by side.
+    let daily_h = if days.len() <= 62 && area.height >= 9 + 9 {
+        14.min(area.height - 9)
+    } else {
+        0
+    };
+    let [daily, row] =
+        Layout::vertical([Constraint::Length(daily_h), Constraint::Min(0)]).areas(area);
+    if daily_h > 0 {
+        draw_daily_bars(frame, daily, app);
+    }
+    if row.height >= 9 {
+        let row = Rect {
+            height: row.height.min(14),
+            ..row
+        };
+        let [weekdays, hours] =
+            Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)]).areas(row);
+        draw_weekday_average(frame, weekdays, app);
+        draw_hour_profile(frame, hours, app);
+    }
+}
+
+/// Under the lists on the right: the period's share by category, the time per device and the
+/// busiest days.
+fn draw_range_right_extras(frame: &mut Frame, area: Rect, app: &App) {
+    let share_h = if area.height >= 4 && !app.snapshot.categories.is_empty() {
+        4
+    } else {
+        0
+    };
+    let [share, rest] =
+        Layout::vertical([Constraint::Length(share_h), Constraint::Min(0)]).areas(area);
+    if share_h > 0 {
+        draw_share_bar(frame, share, app);
+    }
+    let devices_h = if devices_panel_height(app) <= rest.height {
+        devices_panel_height(app)
+    } else {
+        0
+    };
+    let [devices, days, _] = Layout::vertical([
+        Constraint::Length(devices_h),
+        Constraint::Length(rest.height.saturating_sub(devices_h).min(7)),
+        Constraint::Min(0),
+    ])
+    .areas(rest);
+    if devices_h > 0 {
+        draw_devices(frame, devices, app);
+    }
+    if days.height >= 5 {
+        draw_busiest_days(frame, days, app);
+    }
+}
+
+/// One column per day of the period, today in the accent colour, a time label on top when
+/// the columns are wide enough and a date label underneath.
+fn draw_daily_bars(frame: &mut Frame, area: Rect, app: &App) {
+    let snap = &app.snapshot;
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let col_w = (inner_w / snap.days.len().max(1)).clamp(1, 12);
+    // Keep the newest days if they do not all fit.
+    let shown = (inner_w / col_w).min(snap.days.len());
+    let days = &snap.days[snap.days.len() - shown..];
+    let max = days.iter().map(|d| d.total).max().unwrap_or(0).max(1);
+    let with_values = col_w >= 5;
+    let bar_rows = area.height.saturating_sub(if with_values { 4 } else { 3 }) as usize;
+    let glyph_w = if col_w >= 3 { col_w - 1 } else { col_w };
+    let colour = |d: &DayRow| {
+        if d.day == snap.today {
+            tc(app.theme.accent)
+        } else {
+            tc(app.theme.ok)
+        }
+    };
+    let mut lines: Vec<Line> = Vec::new();
+    if with_values {
+        lines.push(Line::from(
+            days.iter()
+                .map(|d| Span::styled(format!("{:^col_w$}", fmt_short(d.total)), app.muted()))
+                .collect::<Vec<_>>(),
+        ));
+    }
+    for row in (0..bar_rows).rev() {
+        lines.push(Line::from(
+            days.iter()
+                .map(|d| {
+                    let level = d.total as f64 / max as f64 * bar_rows as f64;
+                    let on = level > row as f64 || (d.total > 0 && row == 0);
+                    let fill = if on { "█" } else { " " }.repeat(glyph_w);
+                    Span::styled(
+                        format!("{fill}{}", " ".repeat(col_w - glyph_w)),
+                        Style::default().fg(colour(d)),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        ));
+    }
+    // Dates underneath: "Sun 05" when wide, the day number when narrower, and for crowded
+    // columns just the first of each month.
+    let labels: Vec<Span> = days
+        .iter()
+        .map(|d| {
+            let date = chrono::DateTime::from_timestamp(d.day * 86400, 0).unwrap_or_default();
+            let text = if col_w >= 6 {
+                format!("{:^col_w$}", date.format("%a %d"))
+            } else if col_w >= 3 {
+                format!("{:<col_w$}", date.format("%d"))
+            } else if date.format("%d").to_string() == "01" {
+                format!("{:<col_w$}", date.format("%b"))
+            } else {
+                " ".repeat(col_w)
+            };
+            let style = if d.day == snap.today {
+                Style::default().add_modifier(Modifier::BOLD)
+            } else {
+                app.muted()
+            };
+            Span::styled(text, style)
+        })
+        .collect();
+    lines.push(Line::from(labels));
+    frame.render_widget(
+        Paragraph::new(lines).block(app.block(" Active time per day ")),
+        area,
+    );
+}
+
+/// Monday-first position of a local day number (day 0, 1 January 1970, was a Thursday).
+fn weekday_index(day: i64) -> usize {
+    (day + 3).rem_euclid(7) as usize
+}
+
+/// The average active time on each weekday over the period, as seven bars.
+fn draw_weekday_average(frame: &mut Frame, area: Rect, app: &App) {
+    let mut sums = [0i64; 7];
+    let mut counts = [0i64; 7];
+    for d in &app.snapshot.days {
+        sums[weekday_index(d.day)] += d.total;
+        counts[weekday_index(d.day)] += 1;
+    }
+    let averages: Vec<i64> = (0..7).map(|i| sums[i] / counts[i].max(1)).collect();
+    let max = averages.iter().copied().max().unwrap_or(0).max(1);
+    let names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let lines: Vec<Line> = (0..7)
+        .map(|i| {
+            bar_line(
+                names[i],
+                averages[i],
+                max,
+                inner_w,
+                tc(app.theme.accent),
+                4,
+                tc(app.theme.border),
+            )
+        })
+        .collect();
+    frame.render_widget(
+        Paragraph::new(lines).block(app.block(" An average weekday ")),
+        area,
+    );
+}
+
+/// The average active time in each hour of the day over the period, as 24 columns.
+fn draw_hour_profile(frame: &mut Frame, area: Rect, app: &App) {
+    let days = &app.snapshot.days;
+    let count = days.len().max(1) as i64;
+    let hours: Vec<i64> = (0..24)
+        .map(|h| days.iter().map(|d| d.hours[h]).sum::<i64>() / count)
+        .collect();
+    let max = hours.iter().copied().max().unwrap_or(0).max(1);
+    let slot = ((area.width.saturating_sub(2) as usize) / 24).max(1);
+    let rows = area.height.saturating_sub(3) as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    for row in (0..rows).rev() {
+        let spans: Vec<Span> = hours
+            .iter()
+            .map(|secs| {
+                let level = *secs as f64 / max as f64 * rows as f64;
+                let on = level > row as f64 || (*secs > 0 && row == 0);
+                let glyph = if on { "█" } else { " " };
+                Span::styled(
+                    format!(
+                        "{}{}",
+                        glyph.repeat(slot.saturating_sub(1).max(1)),
+                        " ".repeat(slot - slot.saturating_sub(1).max(1))
+                    ),
+                    Style::default().fg(tc(app.theme.accent)),
+                )
+            })
+            .collect();
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::from(
+        (0..24)
+            .map(|h| {
+                let text = if slot >= 3 || h % 3 == 0 {
+                    format!("{:<slot$}", h)
+                } else {
+                    " ".repeat(slot)
+                };
+                Span::styled(text, app.muted())
+            })
+            .collect::<Vec<_>>(),
+    ));
+    frame.render_widget(
+        Paragraph::new(lines).block(app.block(" An average hour ")),
+        area,
+    );
+}
+
+/// The five days with the most active time in the period.
+fn draw_busiest_days(frame: &mut Frame, area: Rect, app: &App) {
+    let mut days: Vec<&DayRow> = app.snapshot.days.iter().filter(|d| d.total > 0).collect();
+    // Most time first; the later day wins a tie so recent records show.
+    days.sort_by(|a, b| b.total.cmp(&a.total).then(b.day.cmp(&a.day)));
+    let max = days.first().map(|d| d.total).unwrap_or(1).max(1);
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let rows = (area.height.saturating_sub(2) as usize).min(5);
+    let lines: Vec<Line> = days
+        .iter()
+        .take(rows)
+        .map(|d| {
+            bar_line(
+                &fmt_day(d.day),
+                d.total,
+                max,
+                inner_w,
+                tc(app.theme.accent),
+                11,
+                tc(app.theme.border),
+            )
+        })
+        .collect();
+    frame.render_widget(
+        Paragraph::new(lines).block(app.block(" Busiest days ")),
+        area,
+    );
 }
 
 /// Category bars above application bars, in the chosen order. With `with_sites` the website
@@ -3321,5 +3620,56 @@ mod tests {
         assert_eq!(rows[0].0, "Terminal");
         assert_eq!(rows[0].2, 3000);
         assert!(rows.iter().any(|r| r.0 == "Music" && r.1 == 0));
+    }
+
+    #[test]
+    fn wide_range_views_fill_the_space_under_the_heatmap_and_the_lists() {
+        for view in [View::Week, View::Month, View::Year] {
+            let mut app = app_with_sites();
+            app.snapshot = sample_app(view).snapshot;
+            app.snapshot.sites = app_with_sites().snapshot.sites;
+            app.snapshot.devices = vec![("mangrove".into(), 3600), ("phone".into(), 900)];
+            let screen = render(&app, 170, 70);
+            for title in ["An average weekday", "An average hour", "Busiest days"] {
+                assert!(screen.contains(title), "{view:?} missing {title}\n{screen}");
+            }
+            assert!(screen.contains("Share of the period"), "{view:?}\n{screen}");
+            assert!(screen.contains("Devices"), "{view:?}\n{screen}");
+        }
+        // One column per day only while the days fit; the week has them, the year does not.
+        assert!(render(&sample_app(View::Week), 170, 70).contains("Active time per day"));
+        assert!(!render(&sample_app(View::Year), 170, 70).contains("Active time per day"));
+    }
+
+    #[test]
+    fn narrow_range_views_keep_their_old_layout() {
+        let screen = render(&sample_app(View::Week), 120, 50);
+        assert!(!screen.contains("An average weekday"), "{screen}");
+    }
+
+    #[test]
+    fn range_views_never_panic_whatever_the_size() {
+        for view in [
+            View::Week,
+            View::Month,
+            View::Year,
+            View::All,
+            View::CalWeek,
+        ] {
+            let app = sample_app(view);
+            for h in (8..90).step_by(3) {
+                for w in [60u16, 100, 139, 140, 170, 230] {
+                    render(&app, w, h);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn weekdays_count_from_monday() {
+        // 1 January 1970 was a Thursday; day 4 (5 January) was a Monday.
+        assert_eq!(weekday_index(0), 3);
+        assert_eq!(weekday_index(4), 0);
+        assert_eq!(weekday_index(-1), 2);
     }
 }
