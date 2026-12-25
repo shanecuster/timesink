@@ -175,6 +175,8 @@ pub struct DayRow {
     pub listening: i64,
     /// Active seconds in each hour of the day.
     pub hours: [i64; 24],
+    /// What the day was made of: seconds per category, most first.
+    pub categories: Vec<(String, i64)>,
 }
 
 /// A block of the day timeline with its category.
@@ -673,6 +675,7 @@ impl Snapshot {
                 total: d.total(),
                 listening: l.total(),
                 hours: *hours,
+                categories: map.group(&d.by_key).1,
             })
             .collect();
 
@@ -1299,5 +1302,26 @@ mod tests {
         assert_eq!(snap.records.as_ref().unwrap().total, 1800);
         let week = Snapshot::load_default(&db, &map(), View::Week, None, now, &utc).unwrap();
         assert!(week.week_apps.is_empty() && week.records.is_none());
+    }
+
+    #[test]
+    fn each_day_knows_what_it_was_made_of() {
+        let day = 10 * 86400;
+        let spans = vec![
+            span(day + 3600, day + 3600 + 1200, "zen"),
+            span(day + 7200, day + 7200 + 600, "wezterm"),
+            span(day + 9000, day + 9000 + 300, "zen"),
+        ];
+        let snap = Snapshot::build(&spans, &[], &map(), View::Today, day + 20 * 3600, &utc);
+        let today = snap.days.last().unwrap();
+        // Browser (zen) 25 minutes, Terminal (wezterm) 10, biggest first, adding up to the total.
+        assert_eq!(
+            today.categories,
+            vec![("Browser".to_string(), 1500), ("Terminal".to_string(), 600)]
+        );
+        assert_eq!(
+            today.categories.iter().map(|c| c.1).sum::<i64>(),
+            today.total
+        );
     }
 }
