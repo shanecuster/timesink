@@ -289,6 +289,8 @@ pub struct Snapshot {
     /// Active seconds on each of the 7 days before the period (oldest first), to compare
     /// today with. Only filled by `load` for the Today view; empty otherwise.
     pub history: Vec<i64>,
+    /// The same 7 days hour by hour (oldest first), for the week-by-hour heat strip.
+    pub history_hours: Vec<[i64; 24]>,
     /// Active seconds per device in the period, most first. Only filled by `load`, and
     /// only when the "all devices" view is shown; empty otherwise.
     pub devices: Vec<(String, i64)>,
@@ -448,9 +450,12 @@ impl Snapshot {
                     key: i.app_class,
                 })
                 .collect();
-            snapshot.history = stats::per_day(&past, before.first, before.last, tz)
+            // One pass gives the hour-by-hour grid; each day's total is the sum of its hours.
+            snapshot.history_hours = stats::hour_grid(&past, before.first, before.last, tz);
+            snapshot.history = snapshot
+                .history_hours
                 .iter()
-                .map(|d| d.by_key.iter().map(|(_, secs)| secs).sum())
+                .map(|hours| hours.iter().sum())
                 .collect();
         }
         Ok(snapshot)
@@ -584,6 +589,7 @@ impl Snapshot {
             now_secs: (now + tz(now)).rem_euclid(86400),
             sites: Vec::new(),
             history: Vec::new(),
+            history_hours: Vec::new(),
             devices: Vec::new(),
         }
     }
@@ -1097,6 +1103,9 @@ mod tests {
         let snap = Snapshot::load_default(&db, &map(), View::Today, None, now, &utc).unwrap();
         assert_eq!(snap.history.len(), 7);
         assert_eq!(snap.history.last(), Some(&3600));
+        // The hour grid agrees: yesterday's hour is the one starting at 01:00.
+        assert_eq!(snap.history_hours.len(), 7);
+        assert_eq!(snap.history_hours[6][1], 3600);
         assert_eq!(
             snap.devices,
             vec![("mangrove".into(), 600), ("pixel".into(), 300)]
