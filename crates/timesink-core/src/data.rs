@@ -293,6 +293,9 @@ pub struct Snapshot {
     pub history: Vec<i64>,
     /// The same 7 days hour by hour (oldest first), for the week-by-hour heat strip.
     pub history_hours: Vec<[i64; 24]>,
+    /// The period just before this one (see [`Range::comparison`]). Filled by `load` for every
+    /// view except Today, All time and Quarter.
+    pub previous: Option<Previous>,
     /// Seconds per category over the 7 days before the period, to compare today with
     /// (divide by 7 for a daily average). Only filled by `load` for the Today view.
     pub history_categories: Vec<(String, i64)>,
@@ -307,6 +310,35 @@ pub struct Snapshot {
     /// Active seconds per device in the period, most first. Only filled by `load`, and
     /// only when the "all devices" view is shown; empty otherwise.
     pub devices: Vec<(String, i64)>,
+}
+
+/// The period just before the one shown, for "this week vs last week" comparisons.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Previous {
+    /// The days it covers.
+    pub range: Range,
+    /// Active seconds in it.
+    pub total: i64,
+    /// Days of it with any activity.
+    pub active_days: i64,
+    /// Seconds per category, most first.
+    pub categories: Vec<(String, i64)>,
+}
+
+impl Range {
+    /// The stretch to compare this period with, or `None` when there is no sensible one.
+    /// It is as long as the part of this period that has passed, and starts one period length
+    /// earlier, so a calendar week that is half over is compared with the first half of the
+    /// week before and not with all of it.
+    pub fn comparison(&self, today: i64) -> Option<Range> {
+        let length = self.last - self.first + 1;
+        let elapsed = self.last.min(today) - self.first + 1;
+        if elapsed < 1 {
+            return None;
+        }
+        let first = self.first - length;
+        Some(Range::new(first, first + elapsed - 1))
+    }
 }
 
 /// Highlights over everything that was ever recorded.
@@ -545,6 +577,28 @@ impl Snapshot {
         if device.is_none() {
             snapshot.devices = db.device_totals_between(from, to)?;
         }
+        if !matches!(view, View::Today | View::All | View::Quarter) {
+            if let Some(prev_range) = range.comparison(stats::local_day(now, tz)) {
+                let (p_from, p_to) = prev_range.bounds(now, tz);
+                let prev_spans: Vec<Span> = db
+                    .intervals_between(p_from, p_to, device)?
+                    .into_iter()
+                    .map(|i| Span {
+                        start: i.start_ts,
+                        end: i.end_ts,
+                        key: i.app_class,
+                    })
+                    .collect();
+                let built =
+                    Snapshot::build_days(&prev_spans, &[], map, View::Week, prev_range, now, tz);
+                snapshot.previous = Some(Previous {
+                    range: prev_range,
+                    total: built.total,
+                    active_days: built.days.iter().filter(|d| d.total > 0).count() as i64,
+                    categories: built.categories,
+                });
+            }
+        }
         if view == View::Today {
             let before = Range::ending(range.first - 1, 7);
             let (h_from, h_to) = before.bounds(now, tz);
@@ -725,6 +779,7 @@ impl Snapshot {
             history: Vec::new(),
             history_hours: Vec::new(),
             history_categories: Vec::new(),
+            previous: None,
             week_apps: Vec::new(),
             week_sites: Vec::new(),
             records: None,
@@ -1323,5 +1378,42 @@ mod tests {
             today.categories.iter().map(|c| c.1).sum::<i64>(),
             today.total
         );
+    }
+
+    #[test]
+    fn the_comparison_period_is_as_long_as_the_part_that_has_passed() {
+        // A full week that is over: the week before it.
+        assert_eq!(Range::new(10, 16).comparison(20), Some(Range::new(3, 9)));
+        // A week that is 3 days in: the first 3 days of the week before.
+        assert_eq!(Range::new(10, 16).comparison(12), Some(Range::new(3, 5)));
+        // Nothing has happened yet.
+        assert_eq!(Range::new(10, 16).comparison(9), None);
+    }
+
+    #[test]
+    fn load_fills_the_previous_period_for_a_week_but_not_for_today() {
+        use crate::syncdoc::DayRows;
+        let db = Db::open_in_memory("viewer").unwrap();
+        let rows = |start: i64, len: i64, class: &str| DayRows {
+            intervals: vec![(start, start + len, class.into(), "1".into())],
+            ..DayRows::default()
+        };
+        // The week ending on day 20 is days 14..=20; the one before is 7..=13.
+        db.replace_day("other", 8, &rows(8 * 86400 + 3600, 1800, "zen"))
+            .unwrap();
+        db.replace_day("other", 12, &rows(12 * 86400 + 3600, 600, "wezterm"))
+            .unwrap();
+        db.replace_day("other", 15, &rows(15 * 86400 + 3600, 3600, "zen"))
+            .unwrap();
+        let now = 20 * 86400 + 20 * 3600;
+        let snap = Snapshot::load_default(&db, &map(), View::Week, None, now, &utc).unwrap();
+        let previous = snap.previous.expect("a week has a week before it");
+        assert_eq!(previous.range, Range::new(7, 13));
+        assert_eq!(previous.total, 2400);
+        assert_eq!(previous.active_days, 2);
+        assert_eq!(previous.categories[0], ("Browser".to_string(), 1800));
+        assert_eq!(snap.total, 3600);
+        let today = Snapshot::load_default(&db, &map(), View::Today, None, now, &utc).unwrap();
+        assert!(today.previous.is_none());
     }
 }
