@@ -530,21 +530,70 @@ fn draw_tabs(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(tabs, area);
 }
 
-/// Today: summary panels on the left, hourly bars and timeline on the right.
-fn draw_today(frame: &mut Frame, area: Rect, app: &App) {
-    let [left, right] =
-        Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)]).areas(area);
-    draw_summary(frame, left, app);
+/// The width (in columns) from which the Today view uses three columns instead of two.
+const WIDE_TODAY: u16 = 140;
 
-    let [hours, timeline, listening] = Layout::vertical([
-        Constraint::Min(8),
+/// The tallest the hourly chart is allowed to be. With only a few busy hours a chart that
+/// fills the whole screen is mostly empty, so it stops growing here.
+const HOURLY_MAX_H: u16 = 16;
+
+/// Today. On a wide terminal with website time to show: three columns (categories and apps |
+/// websites | the day's charts). Otherwise two: summary panels on the left, the charts on
+/// the right.
+fn draw_today(frame: &mut Frame, area: Rect, app: &App) {
+    let wide = area.width >= WIDE_TODAY && !app.snapshot.sites.is_empty();
+    if wide {
+        let [left, middle, right] = Layout::horizontal([
+            Constraint::Percentage(34),
+            Constraint::Percentage(26),
+            Constraint::Percentage(40),
+        ])
+        .areas(area);
+        draw_summary(frame, left, app, false);
+        draw_sites_column(frame, middle, app);
+        draw_day_charts(frame, right, app);
+    } else {
+        let [left, right] =
+            Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
+                .areas(area);
+        draw_summary(frame, left, app, true);
+        draw_day_charts(frame, right, app);
+    }
+}
+
+/// The charts of the day: hours, the timeline strip and what was playing.
+fn draw_day_charts(frame: &mut Frame, area: Rect, app: &App) {
+    // The listening and timeline panels are fixed; the hourly chart gets the rest, up to a
+    // limit, so a quiet day does not turn into two giant bars.
+    let fixed = 5 + 4;
+    let hours_h = area.height.saturating_sub(fixed).clamp(8, HOURLY_MAX_H);
+    let [hours, timeline, listening, _spare] = Layout::vertical([
+        Constraint::Length(hours_h),
         Constraint::Length(5),
         Constraint::Length(4),
+        Constraint::Min(0),
     ])
-    .areas(right);
+    .areas(area);
     draw_hourly(frame, hours, app);
     draw_timeline(frame, timeline, app);
     draw_listening(frame, listening, app);
+}
+
+/// The middle column on a wide screen: website categories above the sites, sharing the
+/// whole column (so a long list of sites is no longer cut off at nine rows).
+fn draw_sites_column(frame: &mut Frame, area: Rect, app: &App) {
+    let site_cats = app.site_category_totals();
+    let cats_h = if site_cats.is_empty() {
+        0
+    } else {
+        (site_cats.len() as u16 + 2).clamp(4, 9)
+    };
+    let [cats_area, sites_area] =
+        Layout::vertical([Constraint::Length(cats_h), Constraint::Min(4)]).areas(area);
+    if cats_h > 0 {
+        draw_site_categories(frame, cats_area, app, &site_cats);
+    }
+    draw_sites(frame, sites_area, app);
 }
 
 /// 7 days or longer: the heatmap (or monthly bars) on the left, summaries on the right.
@@ -560,21 +609,22 @@ fn draw_range(frame: &mut Frame, area: Rect, app: &App) {
         draw_heatmap(frame, map_area, app);
     }
     draw_listening(frame, listening_area, app);
-    draw_summary(frame, right, app);
+    draw_summary(frame, right, app, true);
 }
 
-/// Category bars above application bars, in the chosen order.
-fn draw_summary(frame: &mut Frame, area: Rect, app: &App) {
+/// Category bars above application bars, in the chosen order. With `with_sites` the website
+/// panels follow underneath; the wide Today view puts them in a column of their own instead.
+fn draw_summary(frame: &mut Frame, area: Rect, app: &App, with_sites: bool) {
     let snap = &app.snapshot;
     // Sites get their own panel only when the browser extension has recorded something.
-    let sites_h = if snap.sites.is_empty() {
+    let sites_h = if !with_sites || snap.sites.is_empty() {
         0
     } else {
         (snap.sites.len() as u16 + 2).clamp(4, 9)
     };
     // The website categories sit just above the Sites list, sized to their rows.
     let site_cats = app.site_category_totals();
-    let site_cats_h = if site_cats.is_empty() {
+    let site_cats_h = if !with_sites || site_cats.is_empty() {
         0
     } else {
         (site_cats.len() as u16 + 2).clamp(4, 7)
@@ -1632,6 +1682,65 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    /// An app whose Today view has some website time, for the layout tests.
+    fn app_with_sites() -> App {
+        let mut app = sample_app(View::Today);
+        app.snapshot.sites = ["claude.ai", "github.com", "ts.net"]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| timesink_core::data::SiteTotal {
+                site: name.to_string(),
+                display: name.to_string(),
+                category: "Other".into(),
+                secs: 600 - 100 * i as i64,
+            })
+            .collect();
+        app
+    }
+
+    /// The (row, column) where `needle` first appears on the rendered screen.
+    fn find_on_screen(screen: &str, needle: &str) -> Option<(usize, usize)> {
+        screen.lines().enumerate().find_map(|(row, line)| {
+            line.find(needle)
+                .map(|byte| (row, line[..byte].chars().count()))
+        })
+    }
+
+    #[test]
+    fn a_wide_today_view_puts_the_websites_in_a_column_of_their_own() {
+        let app = app_with_sites();
+        let wide = render(&app, 170, 44);
+        let (cat_row, cat_col) = find_on_screen(&wide, "Categories").unwrap();
+        let (site_row, site_col) = find_on_screen(&wide, "Site categories").unwrap();
+        // Same top row, to the right of the categories, not stacked underneath them.
+        assert_eq!(cat_row, site_row, "{wide}");
+        assert!(site_col > cat_col + 30, "{wide}");
+        // On a narrower screen the websites sit under the applications instead.
+        let narrow = render(&app, 120, 44);
+        let (cat_row, _) = find_on_screen(&narrow, "Categories").unwrap();
+        let (site_row, _) = find_on_screen(&narrow, "Sites").unwrap();
+        assert!(site_row > cat_row + 8, "{narrow}");
+    }
+
+    #[test]
+    fn a_wide_view_without_website_time_keeps_two_columns() {
+        let wide = render(&sample_app(View::Today), 170, 44);
+        assert!(!wide.contains("Sites"), "{wide}");
+        // The charts still start in the right half.
+        let (_, hour_col) = find_on_screen(&wide, "Active time by hour").unwrap();
+        assert!(hour_col > 60, "{wide}");
+    }
+
+    #[test]
+    fn the_hourly_chart_stops_growing_on_a_tall_screen() {
+        let app = sample_app(View::Today);
+        let tall = render(&app, 120, 70);
+        let (hours_row, _) = find_on_screen(&tall, "Active time by hour").unwrap();
+        let (timeline_row, _) = find_on_screen(&tall, "Timeline").unwrap();
+        // The chart panel is exactly its limit tall (title row to the next panel's title).
+        assert_eq!(timeline_row - hours_row, HOURLY_MAX_H as usize, "{tall}");
     }
 
     #[test]
