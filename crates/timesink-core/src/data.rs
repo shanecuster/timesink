@@ -291,9 +291,87 @@ pub struct Snapshot {
     pub history: Vec<i64>,
     /// The same 7 days hour by hour (oldest first), for the week-by-hour heat strip.
     pub history_hours: Vec<[i64; 24]>,
+    /// Seconds per category over the 7 days before the period, to compare today with
+    /// (divide by 7 for a daily average). Only filled by `load` for the Today view.
+    pub history_categories: Vec<(String, i64)>,
+    /// The busiest apps over those 7 days and the period itself. Only filled by `load` for
+    /// the Today view.
+    pub week_apps: Vec<AppTotal>,
+    /// The busiest websites over the same days. Filled by `attach_week_sites`.
+    pub week_sites: Vec<SiteTotal>,
+    /// Best day, best week and streak over everything recorded. Only filled by `load` for
+    /// the Today view, and only when there is anything recorded.
+    pub records: Option<Records>,
     /// Active seconds per device in the period, most first. Only filled by `load`, and
     /// only when the "all devices" view is shown; empty otherwise.
     pub devices: Vec<(String, i64)>,
+}
+
+/// Highlights over everything that was ever recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Records {
+    /// The busiest single day: (local day number, active seconds).
+    pub best_day: (i64, i64),
+    /// The busiest run of 7 days in a row: (first local day, active seconds).
+    pub best_week: (i64, i64),
+    /// Days in a row with activity, counting back from today (or from yesterday while
+    /// today has nothing yet).
+    pub streak: i64,
+    /// Days with any activity at all.
+    pub active_days: i64,
+    /// Active seconds over everything.
+    pub total: i64,
+}
+
+impl Records {
+    /// Work the records out from every recorded span, up to and including local day `today`.
+    /// `None` when there is nothing recorded.
+    pub fn from_spans(spans: &[Span], today: i64, tz: &dyn Fn(i64) -> i64) -> Option<Records> {
+        let first = spans.iter().map(|s| stats::local_day(s.start, tz)).min()?;
+        // One total per day, with the quiet days in between as zeros.
+        let totals: Vec<i64> = stats::per_day(spans, first, today.max(first), tz)
+            .iter()
+            .map(|d| d.total())
+            .collect();
+        // Earliest wins a tie, so a record is not "broken" by an equal day.
+        let (best_index, best_secs) =
+            totals
+                .iter()
+                .enumerate()
+                .fold(
+                    (0usize, 0i64),
+                    |best, (i, s)| if *s > best.1 { (i, *s) } else { best },
+                );
+        // The best 7 days in a row: slide a window along the days.
+        let mut best_week = (first, 0i64);
+        let mut window = 0i64;
+        for (i, secs) in totals.iter().enumerate() {
+            window += secs;
+            if i >= 7 {
+                window -= totals[i - 7];
+            }
+            if window > best_week.1 {
+                best_week = (first + (i as i64 - 6).max(0), window);
+            }
+        }
+        // Count back from today; an empty today does not break a streak that is still alive.
+        let mut streak = 0;
+        let mut index = totals.len();
+        if totals.last() == Some(&0) {
+            index -= 1;
+        }
+        while index > 0 && totals[index - 1] > 0 {
+            streak += 1;
+            index -= 1;
+        }
+        Some(Records {
+            best_day: (first + best_index as i64, best_secs),
+            best_week,
+            streak,
+            active_days: totals.iter().filter(|s| **s > 0).count() as i64,
+            total: totals.iter().sum(),
+        })
+    }
 }
 
 /// Longest quiet gap that still counts as one stretch of work (5 minutes).
@@ -403,6 +481,33 @@ impl Snapshot {
         Ok(())
     }
 
+    /// Fill in the busiest websites over the 7 days before the period and the period itself
+    /// (for the Today view's "this week" panel). Like `attach_sites`, nothing happens when
+    /// the extension has recorded nothing.
+    pub fn attach_week_sites(
+        &mut self,
+        db: &Db,
+        config: &DomainConfig,
+        device: Option<&str>,
+        now: i64,
+        tz: &dyn Fn(i64) -> i64,
+    ) -> Result<()> {
+        self.week_sites.clear();
+        if self.view != View::Today {
+            return Ok(());
+        }
+        let week = Range::ending(self.range.last, 8);
+        let (from, to) = week.bounds(now, tz);
+        let rows = db.domains_between(from, to, device)?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let intervals = db.intervals_between(from, to, device)?;
+        let spans = site_spans(&rows, &intervals, config);
+        self.week_sites = site_totals(&spans, config, from, to);
+        Ok(())
+    }
+
     /// Read the rows for `view` over `range` from the database and work out the numbers.
     pub fn load(
         db: &Db,
@@ -457,6 +562,32 @@ impl Snapshot {
                 .iter()
                 .map(|hours| hours.iter().sum())
                 .collect();
+            // What the 7 days were made of, and the busiest apps once today is added.
+            snapshot.history_categories =
+                Snapshot::build_days(&past, &[], map, View::Week, before, now, tz).categories;
+            let mut week_spans = past;
+            week_spans.extend(spans.iter().cloned());
+            snapshot.week_apps = Snapshot::build_days(
+                &week_spans,
+                &[],
+                map,
+                View::Week,
+                Range::ending(range.last, 8),
+                now,
+                tz,
+            )
+            .apps;
+            // Records look at everything, so they read the whole history once.
+            let everything: Vec<Span> = db
+                .intervals_between(0, to, device)?
+                .into_iter()
+                .map(|i| Span {
+                    start: i.start_ts,
+                    end: i.end_ts,
+                    key: i.app_class,
+                })
+                .collect();
+            snapshot.records = Records::from_spans(&everything, range.last, tz);
         }
         Ok(snapshot)
     }
@@ -590,6 +721,10 @@ impl Snapshot {
             sites: Vec::new(),
             history: Vec::new(),
             history_hours: Vec::new(),
+            history_categories: Vec::new(),
+            week_apps: Vec::new(),
+            week_sites: Vec::new(),
+            records: None,
             devices: Vec::new(),
         }
     }
@@ -1118,5 +1253,51 @@ mod tests {
         // Other views do not carry a history.
         let week = Snapshot::load_default(&db, &map(), View::Week, None, now, &utc).unwrap();
         assert!(week.history.is_empty());
+    }
+
+    #[test]
+    fn records_find_the_best_day_week_and_streak() {
+        let day = |d: i64, secs: i64| span(d * 86400 + 3600, d * 86400 + 3600 + secs, "zen");
+        // Days 1..=3 busy (the third the busiest), a gap on day 4, then days 5 and 6.
+        let spans = vec![
+            day(1, 3600),
+            day(2, 1800),
+            day(3, 7200),
+            day(5, 600),
+            day(6, 900),
+        ];
+        let records = Records::from_spans(&spans, 6, &utc).unwrap();
+        assert_eq!(records.best_day, (3, 7200));
+        // All five busy days fit in one 7-day window, so it holds the lot.
+        assert_eq!(records.best_week.1, 3600 + 1800 + 7200 + 600 + 900);
+        assert_eq!(records.streak, 2);
+        assert_eq!(records.active_days, 5);
+        // An empty today keeps yesterday's streak alive; a quiet yesterday too would end it.
+        assert_eq!(Records::from_spans(&spans, 7, &utc).unwrap().streak, 2);
+        assert_eq!(Records::from_spans(&spans, 8, &utc).unwrap().streak, 0);
+        assert!(Records::from_spans(&[], 6, &utc).is_none());
+    }
+
+    #[test]
+    fn load_fills_the_week_extras_for_today_only() {
+        use crate::syncdoc::DayRows;
+        let db = Db::open_in_memory("viewer").unwrap();
+        let rows = |start: i64, len: i64, class: &str| DayRows {
+            intervals: vec![(start, start + len, class.into(), "1".into())],
+            ..DayRows::default()
+        };
+        db.replace_day("other", 8, &rows(8 * 86400 + 3600, 1200, "zen"))
+            .unwrap();
+        db.replace_day("other", 10, &rows(10 * 86400 + 3600, 600, "wezterm"))
+            .unwrap();
+        let now = 10 * 86400 + 20 * 3600;
+        let snap = Snapshot::load_default(&db, &map(), View::Today, None, now, &utc).unwrap();
+        // Browser time in the 7 days before, and both apps in the busiest-apps list.
+        assert_eq!(snap.history_categories, vec![("Browser".to_string(), 1200)]);
+        assert_eq!(snap.week_apps.len(), 2);
+        assert_eq!(snap.week_apps[0].secs, 1200);
+        assert_eq!(snap.records.as_ref().unwrap().total, 1800);
+        let week = Snapshot::load_default(&db, &map(), View::Week, None, now, &utc).unwrap();
+        assert!(week.week_apps.is_empty() && week.records.is_none());
     }
 }

@@ -536,6 +536,10 @@ fn attach_sites(app: &mut App, db: &Db) {
     {
         app.status = Some(format!(" could not read website time: {e:#}"));
     }
+    // The busiest sites of the past week, for the Today view's bottom panels.
+    let _ =
+        app.snapshot
+            .attach_week_sites(db, &config, app.device.as_deref(), now_ts(), &local_offset);
 }
 
 /// Read how the last sync went from the database, for the footer.
