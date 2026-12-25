@@ -1475,11 +1475,21 @@ fn draw_daily_bars(frame: &mut Frame, area: Rect, app: &App) {
     let with_values = col_w >= 5;
     let bar_rows = area.height.saturating_sub(if with_values { 4 } else { 3 }) as usize;
     let glyph_w = if col_w >= 3 { col_w - 1 } else { col_w };
-    let colour = |d: &DayRow| {
-        if d.day == snap.today {
-            tc(app.theme.accent)
-        } else {
-            tc(app.theme.ok)
+    // The colour of a bar's row: the category that day's time reaches at that height, with
+    // the biggest category at the bottom. A day with no category detail keeps one colour.
+    let colour = |d: &DayRow, row: usize| {
+        let height_in_secs = (row as f64 + 0.5) / bar_rows as f64 * max as f64;
+        let mut so_far = 0i64;
+        for (name, secs) in &d.categories {
+            so_far += secs;
+            if so_far as f64 > height_in_secs {
+                return app.color_of(name);
+            }
+        }
+        // Rounding can put the top row just past the last category: it gets that colour.
+        match d.categories.last() {
+            Some((name, _)) => app.color_of(name),
+            None => tc(app.theme.ok),
         }
     };
     let mut lines: Vec<Line> = Vec::new();
@@ -1499,7 +1509,7 @@ fn draw_daily_bars(frame: &mut Frame, area: Rect, app: &App) {
                     let fill = if on { "█" } else { " " }.repeat(glyph_w);
                     Span::styled(
                         format!("{fill}{}", " ".repeat(col_w - glyph_w)),
-                        Style::default().fg(colour(d)),
+                        Style::default().fg(colour(d, row)),
                     )
                 })
                 .collect::<Vec<_>>(),
@@ -1530,7 +1540,7 @@ fn draw_daily_bars(frame: &mut Frame, area: Rect, app: &App) {
         .collect();
     lines.push(Line::from(labels));
     frame.render_widget(
-        Paragraph::new(lines).block(app.block(" Active time per day ")),
+        Paragraph::new(lines).block(app.block(" Active time per day · by category ")),
         area,
     );
 }
@@ -3671,5 +3681,32 @@ mod tests {
         assert_eq!(weekday_index(0), 3);
         assert_eq!(weekday_index(4), 0);
         assert_eq!(weekday_index(-1), 2);
+    }
+
+    #[test]
+    fn the_daily_bars_are_stacked_in_category_colours() {
+        let mut app = sample_app(View::Week);
+        for day in app.snapshot.days.iter_mut() {
+            day.total = 3600;
+            day.categories = vec![("Browser".into(), 2400), ("Terminal".into(), 1200)];
+        }
+        let mut terminal = Terminal::new(TestBackend::new(170, 70)).unwrap();
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        // Only look inside the daily bars panel (the lists on the right use the same colours).
+        let screen = render(&app, 170, 70);
+        let (title_row, _) = find_on_screen(&screen, "Active time per day").unwrap();
+        let mut colours = std::collections::HashSet::new();
+        for y in title_row as u16..(title_row as u16 + 14).min(buffer.area.height) {
+            for x in 0..100 {
+                if buffer[(x, y)].symbol() == "█" {
+                    colours.insert(format!("{:?}", buffer[(x, y)].fg));
+                }
+            }
+        }
+        for category in ["Browser", "Terminal"] {
+            let wanted = format!("{:?}", app.color_of(category));
+            assert!(colours.contains(&wanted), "no {category} colour on screen");
+        }
     }
 }
