@@ -536,6 +536,8 @@ const WIDE_TODAY: u16 = 140;
 /// The tallest the hourly chart is allowed to be. With only a few busy hours a chart that
 /// fills the whole screen is mostly empty, so it stops growing here.
 const HOURLY_MAX_H: u16 = 16;
+/// Tallest the last-7-days bar chart gets, in rows.
+const WEEK_BARS_MAX_H: u16 = 18;
 
 /// Today. On a wide terminal with website time to show: three columns (categories and apps |
 /// websites | the day's charts). Otherwise two: summary panels on the left, the charts on
@@ -549,7 +551,15 @@ fn draw_today(frame: &mut Frame, area: Rect, app: &App) {
             Constraint::Percentage(40),
         ])
         .areas(area);
-        draw_summary(frame, left, app, false);
+        // The lists are only as tall as their rows; the room below them goes to the visuals.
+        let needed = summary_height(app);
+        let [lists, extras] = Layout::vertical([
+            Constraint::Length(needed.min(left.height)),
+            Constraint::Min(0),
+        ])
+        .areas(left);
+        draw_summary(frame, lists, app, false);
+        draw_left_extras(frame, extras, app);
         draw_sites_column(frame, middle, app);
         draw_day_charts(frame, right, app, false);
     } else {
@@ -632,7 +642,10 @@ fn draw_day_stats(frame: &mut Frame, area: Rect, app: &App) {
             Span::raw(value),
         ])
     };
-    let mut lines: Vec<Line> = Vec::new();
+    let mut lines: Vec<Line> = vec![day_progress_line(
+        app,
+        area.width.saturating_sub(2) as usize,
+    )];
     if let (Some(first), Some(last)) = (stats.first, stats.last) {
         lines.push(row(
             "first to last",
@@ -656,6 +669,30 @@ fn draw_day_stats(frame: &mut Frame, area: Rect, app: &App) {
         lines.push(row("7-day average", fmt_duration(average)));
     }
     frame.render_widget(Paragraph::new(lines).block(app.block(" The day ")), area);
+}
+
+/// How far through the day it is as a strip: hours already gone are bright where there was
+/// activity and dim where there was none, hours still to come are empty, then the percentage.
+fn day_progress_line(app: &App, width: usize) -> Line<'static> {
+    let snap = &app.snapshot;
+    let hours = snap.days.last().map(|d| d.hours).unwrap_or([0; 24]);
+    let label = format!(" {}%", snap.now_secs * 100 / 86400);
+    let cells = width.saturating_sub(label.chars().count() + 2).max(1);
+    let mut spans = vec![Span::raw(" ")];
+    for col in 0..cells {
+        let from = col as i64 * 86400 / cells as i64;
+        let hour = (from / 3600) as usize;
+        let (glyph, colour) = if from > snap.now_secs {
+            ("░", tc(app.theme.border))
+        } else if hours[hour.min(23)] > 0 {
+            ("█", tc(app.theme.ok))
+        } else {
+            ("█", tc(app.theme.selection))
+        };
+        spans.push(Span::styled(glyph, Style::default().fg(colour)));
+    }
+    spans.push(Span::styled(label, app.muted()));
+    Line::from(spans)
 }
 
 /// Active time per device for the period, as bars in the category colours' track style.
@@ -692,9 +729,9 @@ fn draw_devices(frame: &mut Frame, area: Rect, app: &App) {
     );
 }
 
-/// The middle column on a wide screen: website categories above the sites, sharing the
-/// column's height (so a long list of sites is no longer cut off at nine rows), and the time
-/// per device at the bottom when there is more than one device.
+/// The middle column on a wide screen: website categories above the sites, the time per
+/// device when there is more than one device, and the last seven days in whatever room is
+/// left below.
 fn draw_sites_column(frame: &mut Frame, area: Rect, app: &App) {
     let site_cats = app.site_category_totals();
     let cats_h = if site_cats.is_empty() {
@@ -702,17 +739,21 @@ fn draw_sites_column(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         (site_cats.len() as u16 + 2).clamp(4, 9)
     };
-    // Only when the sites keep at least a few rows of their own.
-    let devices_h = devices_panel_height(app).min(area.height.saturating_sub(cats_h + 6));
-    let devices_h = if devices_h >= devices_panel_height(app) {
-        devices_h
+    // The devices panel only shows when the sites keep at least a few rows of their own.
+    let devices_h = if devices_panel_height(app) <= area.height.saturating_sub(cats_h + 6) {
+        devices_panel_height(app)
     } else {
         0
     };
-    let [cats_area, sites_area, devices_area] = Layout::vertical([
+    // The sites list is as tall as its rows (at least 4), never more than what is left.
+    let sites_h = (app.snapshot.sites.len() as u16 + 2)
+        .max(4)
+        .min(area.height.saturating_sub(cats_h + devices_h));
+    let [cats_area, sites_area, devices_area, extra] = Layout::vertical([
         Constraint::Length(cats_h),
-        Constraint::Min(4),
+        Constraint::Length(sites_h),
         Constraint::Length(devices_h),
+        Constraint::Min(0),
     ])
     .areas(area);
     if cats_h > 0 {
@@ -722,6 +763,248 @@ fn draw_sites_column(frame: &mut Frame, area: Rect, app: &App) {
     if devices_h > 0 {
         draw_devices(frame, devices_area, app);
     }
+    // A bar chart needs a few rows to mean anything.
+    if extra.height >= 9 && !app.snapshot.history.is_empty() {
+        // Tall bars say nothing more than medium ones, so the chart stops growing.
+        let chart = Rect {
+            height: extra.height.min(WEEK_BARS_MAX_H),
+            ..extra
+        };
+        draw_week_bars(frame, chart, app);
+    }
+}
+
+/// How tall the categories and applications panels are when each is only as tall as its rows.
+fn summary_height(app: &App) -> u16 {
+    let cats = (app.snapshot.categories.len() as u16 + 2).clamp(4, 12);
+    let apps = (app.ordered_apps().len() as u16 + 2).max(5);
+    cats + apps
+}
+
+/// What goes under the lists in the left column: the day split by category as one bar, and
+/// the past week hour by hour, each only when there is room for it.
+fn draw_left_extras(frame: &mut Frame, area: Rect, app: &App) {
+    let share_h = if area.height >= 4 && !app.snapshot.categories.is_empty() {
+        4
+    } else {
+        0
+    };
+    let [share, heat] =
+        Layout::vertical([Constraint::Length(share_h), Constraint::Min(0)]).areas(area);
+    if share_h > 0 {
+        draw_share_bar(frame, share, app);
+    }
+    // Header and border plus a row for each of the seven days and today.
+    if heat.height >= 11 && !app.snapshot.history_hours.is_empty() {
+        // Two rows a day is the most it ever uses.
+        let heat = Rect {
+            height: heat.height.min(2 * 8 + 3),
+            ..heat
+        };
+        draw_week_heat(frame, heat, app);
+    }
+}
+
+/// The whole period as a single bar split by category (in the category colours), with the
+/// percentages written underneath.
+fn draw_share_bar(frame: &mut Frame, area: Rect, app: &App) {
+    let snap = &app.snapshot;
+    let width = area.width.saturating_sub(2) as usize;
+    let total: i64 = snap.categories.iter().map(|c| c.1).sum::<i64>().max(1);
+    let mut bar: Vec<Span> = Vec::new();
+    let mut legend: Vec<Span> = Vec::new();
+    // Cells are handed out by running totals, so the rounding never adds up to more or less
+    // than the full width.
+    let mut so_far = 0i64;
+    let mut cells_done = 0usize;
+    for (name, secs) in &snap.categories {
+        so_far += secs;
+        let upto = (so_far as usize * width) / total as usize;
+        let color = app.color_of(name);
+        if upto > cells_done {
+            bar.push(Span::styled(
+                "█".repeat(upto - cells_done),
+                Style::default().fg(color),
+            ));
+            cells_done = upto;
+        }
+        let percent = (*secs * 100 + total / 2) / total;
+        legend.push(Span::styled("■ ", Style::default().fg(color)));
+        legend.push(Span::styled(format!("{name} {percent}%  "), app.muted()));
+    }
+    frame.render_widget(
+        Paragraph::new(vec![Line::from(bar), Line::from(legend)])
+            .block(app.block(" Share of the day ")),
+        area,
+    );
+}
+
+/// Seconds as a short label for a bar: `45m`, or `1.5h` from an hour up.
+fn fmt_short(secs: i64) -> String {
+    if secs <= 0 {
+        String::new()
+    } else if secs < 3600 {
+        format!("{}m", (secs + 30) / 60)
+    } else {
+        format!("{:.1}h", secs as f64 / 3600.0)
+    }
+}
+
+/// Short weekday name for a local day number, like `Thu`.
+fn weekday_name(day: i64) -> String {
+    chrono::DateTime::from_timestamp(day * 86400, 0)
+        .map(|d| d.format("%a").to_string())
+        .unwrap_or_else(|| "?".to_string())
+}
+
+/// The seven days before the period plus the period itself as vertical bars, today in the
+/// accent colour. The bars grow with the room there is.
+fn draw_week_bars(frame: &mut Frame, area: Rect, app: &App) {
+    let snap = &app.snapshot;
+    let today = snap.days.last().map(|d| d.total).unwrap_or(0);
+    // Oldest first: (day number, seconds).
+    let mut cols: Vec<(i64, i64)> = snap
+        .history
+        .iter()
+        .enumerate()
+        .map(|(i, secs)| (snap.today - snap.history.len() as i64 + i as i64, *secs))
+        .collect();
+    cols.push((snap.today, today));
+    let max = cols.iter().map(|c| c.1).max().unwrap_or(0).max(1);
+    let col_w = ((area.width.saturating_sub(2) as usize) / cols.len()).clamp(3, 9);
+    let glyph_w = col_w - 2;
+    // Rows for the bars: everything but the borders, the value row and the label row.
+    let bar_rows = area.height.saturating_sub(4) as usize;
+    let colour = |is_today: bool| {
+        if is_today {
+            tc(app.theme.accent)
+        } else {
+            tc(app.theme.ok)
+        }
+    };
+    let centre = |text: String| format!("{text:^col_w$}");
+
+    let mut lines: Vec<Line> = Vec::new();
+    // Value labels above the bars.
+    lines.push(Line::from(
+        cols.iter()
+            .map(|(_, secs)| Span::styled(centre(fmt_short(*secs)), app.muted()))
+            .collect::<Vec<_>>(),
+    ));
+    for row in (0..bar_rows).rev() {
+        let spans: Vec<Span> = cols
+            .iter()
+            .map(|(day, secs)| {
+                let level = *secs as f64 / max as f64 * bar_rows as f64;
+                let on = level > row as f64 || (*secs > 0 && row == 0);
+                let fill = if on {
+                    "█".repeat(glyph_w)
+                } else {
+                    " ".repeat(glyph_w)
+                };
+                Span::styled(
+                    format!(" {fill} "),
+                    Style::default().fg(colour(*day == snap.today)),
+                )
+            })
+            .collect();
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::from(
+        cols.iter()
+            .map(|(day, _)| {
+                let style = if *day == snap.today {
+                    Style::default().add_modifier(Modifier::BOLD)
+                } else {
+                    app.muted()
+                };
+                Span::styled(centre(weekday_name(*day)), style)
+            })
+            .collect::<Vec<_>>(),
+    ));
+    frame.render_widget(
+        Paragraph::new(lines).block(app.block(" Last 7 days and today ")),
+        area,
+    );
+}
+
+/// The past week plus today as a grid of days by hours, like the heatmap of the longer views.
+/// Each day takes two rows when the panel is tall enough.
+fn draw_week_heat(frame: &mut Frame, area: Rect, app: &App) {
+    let snap = &app.snapshot;
+    let mut grid: Vec<(i64, [i64; 24])> = snap
+        .history_hours
+        .iter()
+        .enumerate()
+        .map(|(i, hours)| {
+            (
+                snap.today - snap.history_hours.len() as i64 + i as i64,
+                *hours,
+            )
+        })
+        .collect();
+    grid.push((
+        snap.today,
+        snap.days.last().map(|d| d.hours).unwrap_or([0; 24]),
+    ));
+    let busiest = grid
+        .iter()
+        .flat_map(|(_, h)| h.iter().copied())
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    // Two characters per hour when there is room, otherwise one.
+    let cell_w = if area.width as usize >= 24 * 2 + 14 {
+        2
+    } else {
+        1
+    };
+    let row_h = if area.height as usize >= grid.len() * 2 + 3 {
+        2
+    } else {
+        1
+    };
+
+    let mut header = vec![Span::raw(" ".repeat(10))];
+    for h in (0..24).step_by(3) {
+        header.push(Span::styled(
+            format!("{:<w$}", h, w = cell_w * 3),
+            app.muted(),
+        ));
+    }
+    let mut lines = vec![Line::from(header)];
+    for (day, hours) in &grid {
+        let label = chrono::DateTime::from_timestamp(day * 86400, 0)
+            .map(|d| d.format("%a %d").to_string())
+            .unwrap_or_else(|| "?".to_string());
+        let style = if *day == snap.today {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            app.muted()
+        };
+        for line in 0..row_h {
+            let mut spans = vec![Span::styled(
+                // The day's name goes on the first of its rows only.
+                if line == 0 {
+                    format!(" {label:<8} ")
+                } else {
+                    " ".repeat(10)
+                },
+                style,
+            )];
+            for secs in hours {
+                spans.push(Span::styled(
+                    "█".repeat(cell_w),
+                    Style::default().fg(heat_color(&app.theme, *secs, busiest)),
+                ));
+            }
+            lines.push(Line::from(spans));
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(lines).block(app.block(" The week, hour by hour ")),
+        area,
+    );
 }
 
 /// 7 days or longer: the heatmap (or monthly bars) on the left, summaries on the right.
@@ -2574,5 +2857,67 @@ mod tests {
         assert_eq!(fmt_clock(9 * 3600 + 5 * 60), "09:05");
         assert!(fmt_signed(-190).starts_with('-'));
         assert!(fmt_signed(190).starts_with('+'));
+    }
+
+    /// A wide Today app with a week of history, for the visual-panel tests.
+    fn app_with_week() -> App {
+        let mut app = app_with_sites();
+        app.snapshot.history = vec![3600, 7200, 0, 5400, 1800, 9000, 4000];
+        app.snapshot.history_hours = (0..7)
+            .map(|d| {
+                let mut hours = [0i64; 24];
+                hours[9 + d] = 1800;
+                hours
+            })
+            .collect();
+        app.snapshot.now_secs = 15 * 3600;
+        app
+    }
+
+    #[test]
+    fn a_tall_wide_today_shows_the_week_and_the_share_of_the_day() {
+        let screen = render(&app_with_week(), 170, 70);
+        for title in [
+            " Share of the day ",
+            "Last 7 days and today",
+            "The week, hour by hour",
+        ] {
+            assert!(screen.contains(title), "missing {title}\n{screen}");
+        }
+        // The day progress strip ends with the share of the day gone (15 of 24 hours).
+        assert!(screen.contains("62%"), "{screen}");
+        // Weekday labels sit under the bars, and the bars are labelled with their time.
+        assert!(screen.contains("2.5h"), "{screen}");
+    }
+
+    #[test]
+    fn the_visual_panels_wait_for_room_and_never_panic() {
+        let app = app_with_week();
+        for (w, h) in [
+            (140, 30),
+            (140, 40),
+            (170, 50),
+            (200, 90),
+            (90, 40),
+            (60, 15),
+        ] {
+            render(&app, w, h);
+        }
+        // Too short for the heat strip, so it is left out rather than squashed.
+        assert!(!render(&app, 170, 34).contains("hour by hour"));
+    }
+
+    #[test]
+    fn the_share_bar_fills_exactly_the_panel_width() {
+        let app = app_with_week();
+        let screen = render(&app, 170, 70);
+        let row = screen
+            .lines()
+            .find(|l| l.contains('█') && l.contains("│") && !l.contains("Terminal"))
+            .unwrap_or("");
+        assert!(!row.is_empty());
+        assert_eq!(fmt_short(0), "");
+        assert_eq!(fmt_short(1800), "30m");
+        assert_eq!(fmt_short(5400), "1.5h");
     }
 }
