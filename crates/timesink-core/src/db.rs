@@ -410,6 +410,25 @@ impl Db {
 }
 
 impl Db {
+    /// Seconds of focus time per device within `[from_ts, to_ts)`, most first. Rows are
+    /// clipped to the range, and devices that are switched off (see
+    /// [`Db::set_excluded_devices`]) are left out, like in every "all devices" number.
+    pub fn device_totals_between(&self, from_ts: i64, to_ts: i64) -> Result<Vec<(String, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT device_id, SUM(MIN(end_ts, ?2) - MAX(start_ts, ?1)) AS secs
+             FROM intervals
+             WHERE end_ts > ?1 AND start_ts < ?2
+               AND device_id NOT IN (SELECT value FROM json_each(?3))
+             GROUP BY device_id HAVING secs > 0
+             ORDER BY secs DESC, device_id",
+        )?;
+        let rows = stmt.query_map(params![from_ts, to_ts, self.excluded_json()], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("reading the time per device")
+    }
+
     /// All focus rows that overlap `[from_ts, to_ts)`, oldest first.
     /// Rows are returned whole; callers clip them to the range.
     pub fn intervals_between(
@@ -2081,5 +2100,34 @@ mod listening_tests {
             1
         );
         assert!(db.purge_device("mangrove").is_err());
+    }
+    #[test]
+    fn time_per_device_is_clipped_and_leaves_out_switched_off_devices() {
+        use crate::syncdoc::DayRows;
+        // The viewing computer records nothing itself, so every device below is another one.
+        let db = Db::open_in_memory("viewer").unwrap();
+        let rows = |len: i64| DayRows {
+            intervals: vec![(100, 100 + len, "zen".into(), "1".into())],
+            ..DayRows::default()
+        };
+        db.replace_day("mangrove", 0, &rows(600)).unwrap();
+        db.replace_day("pixel", 0, &rows(300)).unwrap();
+        db.replace_day("emulator", 0, &rows(60)).unwrap();
+        // Most first, whole rows.
+        let all = db.device_totals_between(0, 10_000).unwrap();
+        assert_eq!(
+            all,
+            vec![
+                ("mangrove".into(), 600),
+                ("pixel".into(), 300),
+                ("emulator".into(), 60)
+            ]
+        );
+        // A range that cuts the rows clips them (here: only 50 s of each overlap).
+        let cut = db.device_totals_between(0, 150).unwrap();
+        assert!(cut.iter().all(|(_, secs)| *secs == 50));
+        // Switched-off devices drop out.
+        db.set_excluded_devices(vec!["emulator".into()]);
+        assert_eq!(db.device_totals_between(0, 10_000).unwrap().len(), 2);
     }
 }

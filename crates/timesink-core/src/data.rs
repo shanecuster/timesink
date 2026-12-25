@@ -286,6 +286,84 @@ pub struct Snapshot {
     pub now_secs: i64,
     /// Time on websites, biggest first. Empty unless the browser extension is in use.
     pub sites: Vec<SiteTotal>,
+    /// Active seconds on each of the 7 days before the period (oldest first), to compare
+    /// today with. Only filled by `load` for the Today view; empty otherwise.
+    pub history: Vec<i64>,
+    /// Active seconds per device in the period, most first. Only filled by `load`, and
+    /// only when the "all devices" view is shown; empty otherwise.
+    pub devices: Vec<(String, i64)>,
+}
+
+/// Longest quiet gap that still counts as one stretch of work (5 minutes).
+const STRETCH_GAP_SECS: i64 = 300;
+
+/// A few numbers about one day, worked out from a snapshot of the Today view.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DayStats {
+    /// Seconds after local midnight of the first activity today.
+    pub first: Option<i64>,
+    /// Seconds after local midnight of the end of the last activity today.
+    pub last: Option<i64>,
+    /// The longest run of activity with no pause longer than five minutes, in seconds.
+    pub longest_stretch: i64,
+    /// The busiest hour of the day (0 to 23) and its active seconds.
+    pub busiest_hour: Option<(usize, i64)>,
+    /// How many different hours had any activity.
+    pub active_hours: usize,
+    /// Today's total minus yesterday's, when there is a yesterday to compare with.
+    pub vs_yesterday: Option<i64>,
+    /// The average total of the 7 days before today, when any of them had activity.
+    pub week_average: Option<i64>,
+}
+
+impl Snapshot {
+    /// Numbers about the day at the end of the period: first and last activity, the
+    /// longest stretch, the busiest hour, and how the day compares with the days before.
+    pub fn day_stats(&self) -> DayStats {
+        let mut stats = DayStats::default();
+        // Timeline blocks are per category and can touch or overlap, so sort by start
+        // and merge them into runs before measuring.
+        let mut blocks: Vec<(i64, i64)> = self.timeline.iter().map(|b| (b.start, b.end)).collect();
+        blocks.sort_unstable();
+        stats.first = blocks.first().map(|b| b.0);
+        stats.last = blocks.iter().map(|b| b.1).max();
+        let mut run: Option<(i64, i64)> = None;
+        for (start, end) in blocks {
+            run = match run {
+                // Close enough to the current run: stretch it.
+                Some((from, to)) if start - to <= STRETCH_GAP_SECS => Some((from, to.max(end))),
+                Some((from, to)) => {
+                    stats.longest_stretch = stats.longest_stretch.max(to - from);
+                    Some((start, end))
+                }
+                None => Some((start, end)),
+            };
+        }
+        if let Some((from, to)) = run {
+            stats.longest_stretch = stats.longest_stretch.max(to - from);
+        }
+        if let Some(day) = self.days.last() {
+            stats.active_hours = day.hours.iter().filter(|s| **s > 0).count();
+            stats.busiest_hour = day
+                .hours
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| **s > 0)
+                .max_by_key(|(h, s)| (**s, std::cmp::Reverse(*h)))
+                .map(|(h, s)| (h, *s));
+            let today = day.total;
+            stats.vs_yesterday = self
+                .history
+                .last()
+                .filter(|_| !self.history.is_empty())
+                .map(|y| today - y);
+        }
+        let sum: i64 = self.history.iter().sum();
+        if sum > 0 {
+            stats.week_average = Some(sum / self.history.len() as i64);
+        }
+        stats
+    }
 }
 
 impl Snapshot {
@@ -353,9 +431,29 @@ impl Snapshot {
                 key: player,
             })
             .collect();
-        Ok(Snapshot::build_days(
-            &spans, &listening, map, view, range, now, tz,
-        ))
+        let mut snapshot = Snapshot::build_days(&spans, &listening, map, view, range, now, tz);
+        // The extras that need more than this period's spans.
+        if device.is_none() {
+            snapshot.devices = db.device_totals_between(from, to)?;
+        }
+        if view == View::Today {
+            let before = Range::ending(range.first - 1, 7);
+            let (h_from, h_to) = before.bounds(now, tz);
+            let past: Vec<Span> = db
+                .intervals_between(h_from, h_to, device)?
+                .into_iter()
+                .map(|i| Span {
+                    start: i.start_ts,
+                    end: i.end_ts,
+                    key: i.app_class,
+                })
+                .collect();
+            snapshot.history = stats::per_day(&past, before.first, before.last, tz)
+                .iter()
+                .map(|d| d.by_key.iter().map(|(_, secs)| secs).sum())
+                .collect();
+        }
+        Ok(snapshot)
     }
 
     /// `load` for the view's usual period, the one that ends today ("All time" starts at
@@ -485,6 +583,8 @@ impl Snapshot {
             listening_total,
             now_secs: (now + tz(now)).rem_euclid(86400),
             sites: Vec::new(),
+            history: Vec::new(),
+            devices: Vec::new(),
         }
     }
 }
@@ -908,5 +1008,106 @@ mod tests {
         assert_eq!(totals[0].category, "Research");
         // Clipping to a later window removes the earlier time.
         assert_eq!(site_totals(&spans, &config, 60, 1000)[0].secs, 10);
+    }
+    /// A snapshot of today (day 10) with three bursts of work for the stats tests.
+    fn stats_snapshot() -> Snapshot {
+        let now = 10 * 86400 + 20 * 3600;
+        let day = 10 * 86400;
+        let spans = vec![
+            // 09:00 to 09:30, then a 2 minute pause, then 09:32 to 10:00: one stretch of 60 min.
+            Span {
+                start: day + 9 * 3600,
+                end: day + 9 * 3600 + 1800,
+                key: "wezterm".into(),
+            },
+            Span {
+                start: day + 9 * 3600 + 1920,
+                end: day + 10 * 3600,
+                key: "zen".into(),
+            },
+            // 14:00 to 14:10 after a long break: a separate, shorter stretch.
+            Span {
+                start: day + 14 * 3600,
+                end: day + 14 * 3600 + 600,
+                key: "zen".into(),
+            },
+        ];
+        Snapshot::build(&spans, &[], &map(), View::Today, now, &utc)
+    }
+
+    #[test]
+    fn day_stats_find_the_first_last_and_longest_stretch() {
+        let stats = stats_snapshot().day_stats();
+        assert_eq!(stats.first, Some(9 * 3600));
+        assert_eq!(stats.last, Some(14 * 3600 + 600));
+        // The two-minute pause does not break the first stretch; the long break does.
+        assert_eq!(stats.longest_stretch, 3600);
+        assert_eq!(stats.active_hours, 2);
+        // 09:00 to 10:00 minus the pause is the busiest hour (the 9 o'clock one).
+        assert_eq!(stats.busiest_hour.map(|b| b.0), Some(9));
+        // No history yet: nothing to compare with.
+        assert_eq!(stats.vs_yesterday, None);
+        assert_eq!(stats.week_average, None);
+    }
+
+    #[test]
+    fn day_stats_compare_with_yesterday_and_the_week() {
+        let mut snap = stats_snapshot();
+        let today = snap.total;
+        snap.history = vec![0, 0, 3600, 3600, 3600, 0, 1800];
+        let stats = snap.day_stats();
+        assert_eq!(stats.vs_yesterday, Some(today - 1800));
+        // (3 x 3600 + 1800) / 7 whole seconds.
+        assert_eq!(stats.week_average, Some(12600 / 7));
+        // An all-quiet week has no average to show.
+        snap.history = vec![0; 7];
+        assert_eq!(snap.day_stats().week_average, None);
+    }
+
+    #[test]
+    fn a_day_with_nothing_has_empty_stats() {
+        let snap = Snapshot::build(&[], &[], &map(), View::Today, 10 * 86400 + 3600, &utc);
+        let stats = snap.day_stats();
+        assert_eq!(
+            (stats.first, stats.last, stats.longest_stretch),
+            (None, None, 0)
+        );
+        assert_eq!(stats.busiest_hour, None);
+    }
+
+    #[test]
+    fn load_fills_the_history_and_the_devices() {
+        use crate::syncdoc::DayRows;
+        // The viewing computer records nothing itself; every device here is "someone else"
+        // (a download may not overwrite a computer's own rows).
+        let db = Db::open_in_memory("viewer").unwrap();
+        let rows = |start: i64, len: i64| DayRows {
+            intervals: vec![(start, start + len, "zen".into(), "1".into())],
+            ..DayRows::default()
+        };
+        // Yesterday (day 9): an hour on mangrove. Today (day 10): ten minutes on mangrove
+        // and five on the phone.
+        db.replace_day("mangrove", 9, &rows(9 * 86400 + 3600, 3600))
+            .unwrap();
+        db.replace_day("mangrove", 10, &rows(10 * 86400 + 3600, 600))
+            .unwrap();
+        db.replace_day("pixel", 10, &rows(10 * 86400 + 7200, 300))
+            .unwrap();
+        let now = 10 * 86400 + 20 * 3600;
+        let snap = Snapshot::load_default(&db, &map(), View::Today, None, now, &utc).unwrap();
+        assert_eq!(snap.history.len(), 7);
+        assert_eq!(snap.history.last(), Some(&3600));
+        assert_eq!(
+            snap.devices,
+            vec![("mangrove".into(), 600), ("pixel".into(), 300)]
+        );
+        // One device alone: no breakdown, and the history is that device's too.
+        let alone =
+            Snapshot::load_default(&db, &map(), View::Today, Some("pixel"), now, &utc).unwrap();
+        assert!(alone.devices.is_empty());
+        assert_eq!(alone.history.iter().sum::<i64>(), 0);
+        // Other views do not carry a history.
+        let week = Snapshot::load_default(&db, &map(), View::Week, None, now, &utc).unwrap();
+        assert!(week.history.is_empty());
     }
 }
