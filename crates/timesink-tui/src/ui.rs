@@ -1471,13 +1471,20 @@ fn draw_side_charts(frame: &mut Frame, area: Rect, app: &App) {
     if weekday_h > 0 {
         draw_weekday_average(frame, weekdays, app);
     }
+    // The busiest days go under the hour chart when there is room for both.
+    let busiest_h = if hours.height >= 8 + 7 { 7 } else { 0 };
+    let hours_h = (hours.height - busiest_h).min(14);
+    let [hours, busiest, _] = Layout::vertical([
+        Constraint::Length(hours_h),
+        Constraint::Length(busiest_h),
+        Constraint::Min(0),
+    ])
+    .areas(hours);
     if hours.height >= 8 {
-        // The hour chart stops growing at a sensible height.
-        let hours = Rect {
-            height: hours.height.min(14),
-            ..hours
-        };
         draw_hour_profile(frame, hours, app);
+    }
+    if busiest_h > 0 {
+        draw_busiest_days(frame, busiest, app);
     }
 }
 
@@ -1619,37 +1626,66 @@ fn draw_comparison(frame: &mut Frame, area: Rect, app: &App) {
             Span::raw(format!("{now:>9}")),
             Span::styled(format!("  before {before:>9}  "), app.muted()),
         ];
-        if let Some((text, up)) = change {
-            spans.push(styled(text, up));
-        }
+        // The change is padded to a fixed width so the bars after it line up.
+        let (text, up) = change.unwrap_or_default();
+        spans.push(styled(format!("{text:<COMPARE_CHANGE_W$}"), up));
         Line::from(spans)
     };
-    lines.push(summary(
-        "active time",
-        fmt_duration(snap.total),
-        fmt_duration(previous.total),
-        Some(change_text(snap.total, previous.total)),
+    // The room left for a bar after the text part of a row, from the panel's inner width.
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let text_w = 1 + 16 + 9 + 2 + 7 + 1 + 9 + 2 + COMPARE_CHANGE_W;
+    let bar_w = inner_w.saturating_sub(text_w + 2);
+    let with_bars = bar_w >= 12;
+    let accent = tc(app.theme.accent);
+    // A line followed by its bar (when there is room for one).
+    let with_bar = |mut line: Line<'static>, now: i64, before: i64, colour: Color| {
+        if with_bars {
+            line.spans.push(Span::raw(" "));
+            line.spans.extend(change_bar(now, before, bar_w, colour));
+        }
+        line
+    };
+    lines.push(with_bar(
+        summary(
+            "active time",
+            fmt_duration(snap.total),
+            fmt_duration(previous.total),
+            Some(change_text(snap.total, previous.total)),
+        ),
+        snap.total,
+        previous.total,
+        accent,
     ));
-    lines.push(summary(
-        "active days",
-        this_active.to_string(),
-        previous.active_days.to_string(),
-        None,
+    lines.push(with_bar(
+        summary(
+            "active days",
+            this_active.to_string(),
+            previous.active_days.to_string(),
+            None,
+        ),
+        this_active,
+        previous.active_days,
+        accent,
     ));
     let (now_avg, before_avg) = (
         per_day(snap.total, this_active),
         per_day(previous.total, previous.active_days),
     );
-    lines.push(summary(
-        "per active day",
-        fmt_duration(now_avg),
-        fmt_duration(before_avg),
-        Some(change_text(now_avg, before_avg)),
+    lines.push(with_bar(
+        summary(
+            "per active day",
+            fmt_duration(now_avg),
+            fmt_duration(before_avg),
+            Some(change_text(now_avg, before_avg)),
+        ),
+        now_avg,
+        before_avg,
+        accent,
     ));
     let room = area.height.saturating_sub(2) as usize - lines.len().min(area.height as usize - 2);
     for (name, now, before) in comparison_rows(app).into_iter().take(room) {
         let (text, up) = change_text(now, before);
-        lines.push(Line::from(vec![
+        let line = Line::from(vec![
             Span::raw(" "),
             Span::styled("■ ", Style::default().fg(app.color_of(&name))),
             Span::raw(format!("{name:<14}")),
@@ -1658,10 +1694,34 @@ fn draw_comparison(frame: &mut Frame, area: Rect, app: &App) {
                 format!("  before {:>9}  ", fmt_duration(before)),
                 app.muted(),
             ),
-            styled(text, up),
-        ]));
+            styled(format!("{text:<COMPARE_CHANGE_W$}"), up),
+        ]);
+        lines.push(with_bar(line, now, before, app.color_of(&name)));
     }
     frame.render_widget(Paragraph::new(lines).block(app.block(title.as_str())), area);
+}
+
+/// Width the change text is padded to in the comparison panel (`▲ +40h 55m (+14300%)`).
+const COMPARE_CHANGE_W: usize = 22;
+
+/// A bar for this period with a marker where the period before ended, scaled so the longer
+/// of the two fills the width. The marker is `┃`, drawn over the bar when it is shorter.
+fn change_bar(now: i64, before: i64, width: usize, colour: Color) -> Vec<Span<'static>> {
+    let scale = now.max(before).max(1) as f64;
+    let filled = (now as f64 / scale * width as f64).round() as usize;
+    // Where the earlier period reached, kept inside the bar's width.
+    let mark = ((before as f64 / scale * width as f64).round() as usize).clamp(1, width) - 1;
+    (0..width)
+        .map(|i| {
+            if i == mark {
+                Span::styled("┃", Style::default().add_modifier(Modifier::BOLD))
+            } else if i < filled {
+                Span::styled("█", Style::default().fg(colour))
+            } else {
+                Span::raw(" ")
+            }
+        })
+        .collect()
 }
 
 /// One column per day of the period, today in the accent colour, a time label on top when
@@ -3964,5 +4024,51 @@ mod tests {
         let (map_row, _) = find_on_screen(&week, "Active time by day and hour").unwrap();
         let (weekday_row, _) = find_on_screen(&week, "An average weekday").unwrap();
         assert!(weekday_row > map_row, "{week}");
+    }
+
+    #[test]
+    fn comparison_rows_get_a_bar_with_a_marker_for_the_period_before() {
+        // Longer than before: the bar fills the width and the marker sits inside it.
+        let spans = change_bar(200, 100, 10, Color::Red);
+        assert_eq!(spans.len(), 10);
+        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, "████┃█████");
+        // Shorter than before: the marker is the last cell, past the end of the bar.
+        let text: String = change_bar(50, 100, 10, Color::Red)
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(text, "█████    ┃");
+        // Nothing at all still draws, with the marker in the first cell.
+        let text: String = change_bar(0, 0, 4, Color::Red)
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(text, "┃   ");
+    }
+
+    #[test]
+    fn a_month_fills_the_comparison_and_the_side_with_bars_and_busiest_days() {
+        let mut app = sample_app(View::Month);
+        app.snapshot.previous = Some(timesink_core::data::Previous {
+            range: timesink_core::period::Range::new(1, 30),
+            total: app.snapshot.total / 2,
+            active_days: 20,
+            categories: vec![("Browser".into(), 1000)],
+        });
+        let screen = render(&app, 170, 75);
+        assert!(screen.contains("┃"), "{screen}");
+        // The side column now ends with the busiest days under the hour chart.
+        let (hour_row, hour_col) = find_on_screen(&screen, "An average hour").unwrap();
+        // The lists on the right may carry a panel of the same name, so look for the one that
+        // sits in the hour chart's column.
+        let under_hours = screen.lines().enumerate().any(|(row, line)| {
+            line.chars()
+                .collect::<String>()
+                .find("Busiest days")
+                .map(|byte| line[..byte].chars().count())
+                .is_some_and(|col| col == hour_col && row > hour_row)
+        });
+        assert!(under_hours, "{screen}");
     }
 }
