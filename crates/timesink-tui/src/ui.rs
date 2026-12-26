@@ -1392,6 +1392,10 @@ fn draw_range(frame: &mut Frame, area: Rect, app: &App) {
     }
     if beside {
         draw_range_left_below(frame, extras, app);
+    } else if app.snapshot.by_month() && (1..=120).contains(&app.snapshot.days.len()) {
+        // A quarter, or a custom range of a few months: there are too many days to list, so
+        // the months list is short and the room under it goes to the calendar and charts.
+        draw_quarter_extras(frame, extras, app);
     } else {
         draw_range_left_extras(frame, extras, app);
     }
@@ -1460,6 +1464,113 @@ fn draw_range_left_extras(frame: &mut Frame, area: Rect, app: &App) {
             Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)]).areas(row);
         draw_weekday_average(frame, weekdays, app);
         draw_hour_profile(frame, hours, app);
+    }
+}
+
+/// Every day of the period as a small square, a column for each Monday-to-Sunday week and a
+/// row for each weekday, coloured by how busy the day was. Months are named above the
+/// first week that starts in them.
+fn draw_calendar_grid(frame: &mut Frame, area: Rect, app: &App) {
+    let snap = &app.snapshot;
+    let Some(first) = snap.days.first() else {
+        return;
+    };
+    let week_of = |day: i64| (day + 3).div_euclid(7);
+    let first_week = week_of(first.day);
+    let weeks =
+        (week_of(snap.days.last().map(|d| d.day).unwrap_or(first.day)) - first_week + 1) as usize;
+    let label_w = 5;
+    let inner_w = area.width.saturating_sub(2) as usize;
+    // Wide squares when there is room for them, but never fewer than two characters.
+    let cell_w = (inner_w.saturating_sub(label_w) / weeks.max(1)).clamp(2, 6);
+    let busiest = snap.days.iter().map(|d| d.total).max().unwrap_or(0).max(1);
+
+    // The month names: a label above the first week that has a 1st-to-7th in it.
+    let mut header = " ".repeat(label_w);
+    for w in 0..weeks {
+        let monday = (first_week + w as i64) * 7 - 3;
+        let name = (0..7)
+            .filter_map(|i| timesink_core::period::date_of(monday + i))
+            .find(|date| chrono::Datelike::day(date) == 1)
+            .map(|date| date.format("%b").to_string());
+        let text = name.unwrap_or_default();
+        header.push_str(&format!("{text:<cell_w$}"));
+    }
+    let mut lines = vec![Line::styled(header, app.muted())];
+    let names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    for (row, name) in names.iter().enumerate() {
+        let mut spans = vec![Span::styled(format!("{name:<label_w$}"), app.muted())];
+        for w in 0..weeks {
+            let day = (first_week + w as i64) * 7 - 3 + row as i64;
+            let cell = snap.days.iter().find(|d| d.day == day);
+            spans.push(match cell {
+                // A day of the period: coloured by its time, with a dot in the empty ones.
+                Some(d) if d.total > 0 => Span::styled(
+                    "█".repeat(cell_w - 1) + " ",
+                    Style::default().fg(heat_color(&app.theme, d.total, busiest)),
+                ),
+                Some(_) => Span::styled(
+                    "█".repeat(cell_w - 1) + " ",
+                    Style::default().fg(tc(app.theme.selection)),
+                ),
+                // Before the period starts or after it ends.
+                None => Span::raw(" ".repeat(cell_w)),
+            });
+        }
+        lines.push(Line::from(spans));
+    }
+    frame.render_widget(
+        Paragraph::new(lines).block(app.block(" Every day, a week to a column ")),
+        area,
+    );
+}
+
+/// Under the months list of a quarter (or a custom range of a few months): the calendar
+/// grid, the comparison with the period before, a column per week, then the average weekday
+/// and hour side by side. Each shows only when it fits, in that order.
+fn draw_quarter_extras(frame: &mut Frame, area: Rect, app: &App) {
+    // Take a panel of `h` rows off the top of what is left, if that many are left.
+    fn take(area: &mut Rect, h: u16) -> Option<Rect> {
+        if h == 0 || area.height < h {
+            return None;
+        }
+        let top = Rect { height: h, ..*area };
+        *area = Rect {
+            y: area.y + h,
+            height: area.height - h,
+            ..*area
+        };
+        Some(top)
+    }
+    let mut area = area;
+    if let Some(grid) = take(&mut area, 10) {
+        draw_calendar_grid(frame, grid, app);
+    }
+    if app.snapshot.previous.is_some() {
+        if let Some(compare) = take(&mut area, compare_height(app)) {
+            draw_comparison(frame, compare, app);
+        }
+    }
+    // The weekly columns leave room for the weekday and hour charts when there is any to spare.
+    let weekly_h = if area.height >= 10 + 9 {
+        (area.height - 9).min(14)
+    } else {
+        area.height.min(14)
+    };
+    if weekly_h >= 10 {
+        if let Some(weekly) = take(&mut area, weekly_h) {
+            draw_weekly_bars(frame, weekly, app);
+        }
+    }
+    if area.height >= 9 {
+        let row_h = area.height.min(14);
+        if let Some(row) = take(&mut area, row_h) {
+            let [weekdays, hours] =
+                Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
+                    .areas(row);
+            draw_weekday_average(frame, weekdays, app);
+            draw_hour_profile(frame, hours, app);
+        }
     }
 }
 
@@ -1727,12 +1838,54 @@ fn change_bar(now: i64, before: i64, width: usize, colour: Color) -> Vec<Span<'s
 /// One column per day of the period, today in the accent colour, a time label on top when
 /// the columns are wide enough and a date label underneath.
 fn draw_daily_bars(frame: &mut Frame, area: Rect, app: &App) {
+    draw_columns(frame, area, app, &app.snapshot.days, false);
+}
+
+/// The same columns for whole weeks (each "day" row stands for the week starting on it).
+fn draw_weekly_bars(frame: &mut Frame, area: Rect, app: &App) {
+    draw_columns(frame, area, app, &weekly_rows(&app.snapshot), true);
+}
+
+/// Group the days into Monday-to-Sunday weeks: one row per week, dated by its Monday, with
+/// the weeks' totals and category times added up.
+fn weekly_rows(snap: &timesink_core::data::Snapshot) -> Vec<DayRow> {
+    let mut weeks: Vec<DayRow> = Vec::new();
+    for d in &snap.days {
+        let monday = d.day - weekday_index(d.day) as i64;
+        if weeks.last().map(|w| w.day) != Some(monday) {
+            weeks.push(DayRow {
+                day: monday,
+                total: 0,
+                listening: 0,
+                hours: [0; 24],
+                categories: Vec::new(),
+            });
+        }
+        let week = weeks.last_mut().unwrap();
+        week.total += d.total;
+        week.listening += d.listening;
+        for (name, secs) in &d.categories {
+            match week.categories.iter_mut().find(|c| &c.0 == name) {
+                Some(c) => c.1 += secs,
+                None => week.categories.push((name.clone(), *secs)),
+            }
+        }
+    }
+    for week in &mut weeks {
+        week.categories
+            .sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    }
+    weeks
+}
+
+/// Draw one stacked column for each row in `days` (days, or weeks when `weekly`).
+fn draw_columns(frame: &mut Frame, area: Rect, app: &App, days: &[DayRow], weekly: bool) {
     let snap = &app.snapshot;
     let inner_w = area.width.saturating_sub(2) as usize;
-    let col_w = (inner_w / snap.days.len().max(1)).clamp(1, 12);
-    // Keep the newest days if they do not all fit.
-    let shown = (inner_w / col_w).min(snap.days.len());
-    let days = &snap.days[snap.days.len() - shown..];
+    let col_w = (inner_w / days.len().max(1)).clamp(1, 12);
+    // Keep the newest columns if they do not all fit.
+    let shown = (inner_w / col_w).min(days.len());
+    let days = &days[days.len() - shown..];
     let max = days.iter().map(|d| d.total).max().unwrap_or(0).max(1);
     let with_values = col_w >= 5;
     let bar_rows = area.height.saturating_sub(if with_values { 4 } else { 3 }) as usize;
@@ -1783,7 +1936,9 @@ fn draw_daily_bars(frame: &mut Frame, area: Rect, app: &App) {
         .iter()
         .map(|d| {
             let date = chrono::DateTime::from_timestamp(d.day * 86400, 0).unwrap_or_default();
-            let text = if col_w >= 6 {
+            let text = if col_w >= 6 && weekly {
+                format!("{:^col_w$}", date.format("%b %d"))
+            } else if col_w >= 6 {
                 format!("{:^col_w$}", date.format("%a %d"))
             } else if col_w >= 3 {
                 format!("{:<col_w$}", date.format("%d"))
@@ -1792,7 +1947,13 @@ fn draw_daily_bars(frame: &mut Frame, area: Rect, app: &App) {
             } else {
                 " ".repeat(col_w)
             };
-            let style = if d.day == snap.today {
+            // A week counts as "now" while today falls inside it.
+            let is_now = if weekly {
+                d.day <= snap.today && snap.today < d.day + 7
+            } else {
+                d.day == snap.today
+            };
+            let style = if is_now {
                 Style::default().add_modifier(Modifier::BOLD)
             } else {
                 app.muted()
@@ -1802,7 +1963,11 @@ fn draw_daily_bars(frame: &mut Frame, area: Rect, app: &App) {
         .collect();
     lines.push(Line::from(labels));
     frame.render_widget(
-        Paragraph::new(lines).block(app.block(" Active time per day · by category ")),
+        Paragraph::new(lines).block(app.block(if weekly {
+            " Active time per week · by category "
+        } else {
+            " Active time per day · by category "
+        })),
         area,
     );
 }
@@ -4070,5 +4235,47 @@ mod tests {
                 .is_some_and(|col| col == hour_col && row > hour_row)
         });
         assert!(under_hours, "{screen}");
+    }
+
+    #[test]
+    fn a_quarter_fills_its_left_side_with_a_calendar_weeks_and_a_comparison() {
+        let mut app = sample_app(View::Quarter);
+        app.snapshot.previous = Some(timesink_core::data::Previous {
+            range: timesink_core::period::Range::new(1, 30),
+            total: app.snapshot.total / 2,
+            active_days: 20,
+            categories: vec![("Browser".into(), 1000)],
+        });
+        let screen = render(&app, 170, 75);
+        for title in [
+            "Every day, a week to a column",
+            "Active time per week",
+            "against the one before",
+            "An average weekday",
+        ] {
+            assert!(screen.contains(title), "missing {title}\n{screen}");
+        }
+    }
+
+    #[test]
+    fn weeks_add_up_their_days_and_start_on_monday() {
+        let mut app = sample_app(View::Quarter);
+        let days = app.snapshot.days.len();
+        for d in app.snapshot.days.iter_mut() {
+            d.total = 100;
+            d.categories = vec![("Browser".into(), 100)];
+        }
+        let weeks = weekly_rows(&app.snapshot);
+        assert!(weeks.len() >= days / 7 && weeks.len() <= days / 7 + 2);
+        // Every week starts on a Monday, and no time is lost or made up.
+        assert!(weeks.iter().all(|w| weekday_index(w.day) == 0));
+        assert_eq!(
+            weeks.iter().map(|w| w.total).sum::<i64>(),
+            100 * days as i64
+        );
+        assert_eq!(
+            weeks.iter().map(|w| w.categories[0].1).sum::<i64>(),
+            100 * days as i64
+        );
     }
 }
