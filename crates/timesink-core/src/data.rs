@@ -341,6 +341,38 @@ impl Range {
     }
 }
 
+/// The stretch to compare `range` (shown in `view`) with, or `None` for views with nothing
+/// to compare against. Calendar views line up with the same days of the calendar period
+/// before: a week that is Monday to Friday so far is compared with the Monday to Friday of
+/// the week before, and a quarter that is 20 days old with the first 20 days of the last one.
+/// Every other view uses [`Range::comparison`].
+pub fn comparison_for(view: View, range: Range, today: i64) -> Option<Range> {
+    let elapsed = range.last.min(today) - range.first + 1;
+    if elapsed < 1 {
+        return None;
+    }
+    match view {
+        View::Today | View::All => None,
+        View::CalWeek => {
+            let first = range.first - 7;
+            Some(Range::new(first, first + elapsed - 1))
+        }
+        View::Quarter => {
+            // The first day of the quarter before: three months earlier.
+            use chrono::Datelike;
+            let start = crate::period::date_of(range.first)?;
+            let (year, month) = if start.month() <= 3 {
+                (start.year() - 1, start.month() + 9)
+            } else {
+                (start.year(), start.month() - 3)
+            };
+            let first = crate::period::day_of(chrono::NaiveDate::from_ymd_opt(year, month, 1)?);
+            Some(Range::new(first, first + elapsed - 1))
+        }
+        _ => range.comparison(today),
+    }
+}
+
 /// Highlights over everything that was ever recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Records {
@@ -577,8 +609,8 @@ impl Snapshot {
         if device.is_none() {
             snapshot.devices = db.device_totals_between(from, to)?;
         }
-        if !matches!(view, View::Today | View::All | View::Quarter) {
-            if let Some(prev_range) = range.comparison(stats::local_day(now, tz)) {
+        {
+            if let Some(prev_range) = comparison_for(view, range, stats::local_day(now, tz)) {
                 let (p_from, p_to) = prev_range.bounds(now, tz);
                 let prev_spans: Vec<Span> = db
                     .intervals_between(p_from, p_to, device)?
@@ -1415,5 +1447,27 @@ mod tests {
         assert_eq!(snap.total, 3600);
         let today = Snapshot::load_default(&db, &map(), View::Today, None, now, &utc).unwrap();
         assert!(today.previous.is_none());
+    }
+
+    #[test]
+    fn calendar_views_compare_with_the_same_days_of_the_period_before() {
+        use crate::period::{day_of, Range};
+        let d = |y, m, dd| day_of(chrono::NaiveDate::from_ymd_opt(y, m, dd).unwrap());
+        // Monday 21 to Friday 25 December 2026, against Monday 14 to Friday 18.
+        let week = Range::new(d(2026, 12, 21), d(2026, 12, 25));
+        assert_eq!(
+            comparison_for(View::CalWeek, week, d(2026, 12, 25)),
+            Some(Range::new(d(2026, 12, 14), d(2026, 12, 18)))
+        );
+        // 1 October to 25 December is 86 days into Q4; the same 86 days of Q3 start 1 July.
+        let q4 = Range::new(d(2026, 10, 1), d(2026, 12, 31));
+        let prev = comparison_for(View::Quarter, q4, d(2026, 12, 25)).unwrap();
+        assert_eq!(prev.first, d(2026, 7, 1));
+        assert_eq!(prev.last, d(2026, 7, 1) + 85);
+        // Q1 looks back to Q4 of the year before.
+        let q1 = Range::new(d(2026, 1, 1), d(2026, 3, 31));
+        let prev = comparison_for(View::Quarter, q1, d(2026, 2, 1)).unwrap();
+        assert_eq!(prev.first, d(2025, 10, 1));
+        assert_eq!(comparison_for(View::All, q1, d(2026, 2, 1)), None);
     }
 }
