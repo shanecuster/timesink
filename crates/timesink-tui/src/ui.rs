@@ -543,6 +543,10 @@ const TYPICAL_MAX_H: u16 = 14;
 const RECORDS_H: u16 = 7;
 /// Fewest rows the week-by-hour grid is drawn in: its border, header and eight days.
 const HEAT_MIN_H: u16 = 11;
+/// Width the heatmap needs (labels, 24 hours of two cells, and the day's total), and how
+/// many days make it tall enough to put the weekday and hour charts beside it.
+const HEATMAP_W: u16 = 72;
+const BESIDE_MIN_DAYS: usize = 14;
 /// Fewest and most rows of the busiest-this-week panel.
 const TOP_WEEK_MIN_H: u16 = 9;
 const TOP_WEEK_MAX_H: u16 = 15;
@@ -1355,12 +1359,26 @@ fn draw_range(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         left.height.saturating_sub(4)
     };
-    let [map_area, listening_area, extras] = Layout::vertical([
+    let [map_row, listening_area, extras] = Layout::vertical([
         Constraint::Length(map_h.max(6).min(left.height.saturating_sub(4))),
         Constraint::Length(4),
         Constraint::Min(0),
     ])
     .areas(left);
+    // A month or so of days makes the heatmap tall and leaves room beside it, so there the
+    // weekday and hour charts move to its side and the rest goes underneath.
+    let beside = wide
+        && !app.snapshot.by_month()
+        && app.snapshot.days.len() > BESIDE_MIN_DAYS
+        && left.width >= HEATMAP_W + 30;
+    let map_area = if beside {
+        let [map_area, side] =
+            Layout::horizontal([Constraint::Length(HEATMAP_W), Constraint::Min(0)]).areas(map_row);
+        draw_side_charts(frame, side, app);
+        map_area
+    } else {
+        map_row
+    };
     // Too many days to list for a year or longer, so those views sum up by month instead.
     if app.snapshot.by_month() {
         draw_months(frame, map_area, app);
@@ -1372,7 +1390,11 @@ fn draw_range(frame: &mut Frame, area: Rect, app: &App) {
         draw_summary(frame, right, app, true);
         return;
     }
-    draw_range_left_extras(frame, extras, app);
+    if beside {
+        draw_range_left_below(frame, extras, app);
+    } else {
+        draw_range_left_extras(frame, extras, app);
+    }
     // The lists take only the rows they need; the visuals go underneath.
     let needed = summary_height(app) + site_panels_height(app);
     let [lists, below] = Layout::vertical([
@@ -1438,6 +1460,46 @@ fn draw_range_left_extras(frame: &mut Frame, area: Rect, app: &App) {
             Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)]).areas(row);
         draw_weekday_average(frame, weekdays, app);
         draw_hour_profile(frame, hours, app);
+    }
+}
+
+/// Beside a tall heatmap: the average weekday above the average hour, each when it fits.
+fn draw_side_charts(frame: &mut Frame, area: Rect, app: &App) {
+    let weekday_h = if area.height >= 9 { 9 } else { 0 };
+    let [weekdays, hours] =
+        Layout::vertical([Constraint::Length(weekday_h), Constraint::Min(0)]).areas(area);
+    if weekday_h > 0 {
+        draw_weekday_average(frame, weekdays, app);
+    }
+    if hours.height >= 8 {
+        // The hour chart stops growing at a sensible height.
+        let hours = Rect {
+            height: hours.height.min(14),
+            ..hours
+        };
+        draw_hour_profile(frame, hours, app);
+    }
+}
+
+/// Under a tall heatmap: the comparison with the period before, then a column per day while
+/// the days fit and there are rows for it.
+fn draw_range_left_below(frame: &mut Frame, area: Rect, app: &App) {
+    let compare_h = if app.snapshot.previous.is_some() && area.height >= 7 {
+        compare_height(app).min(area.height)
+    } else {
+        0
+    };
+    let [compare, rest] =
+        Layout::vertical([Constraint::Length(compare_h), Constraint::Min(0)]).areas(area);
+    if compare_h > 0 {
+        draw_comparison(frame, compare, app);
+    }
+    if app.snapshot.days.len() <= 62 && rest.height >= 10 {
+        let rest = Rect {
+            height: rest.height.min(14),
+            ..rest
+        };
+        draw_daily_bars(frame, rest, app);
     }
 }
 
@@ -3877,5 +3939,30 @@ mod tests {
         assert_eq!(change_text(5, 5), ("• no change".to_string(), false));
         // No percentage when there was nothing before to compare with.
         assert!(!change_text(60, 0).0.contains('%'));
+    }
+
+    #[test]
+    fn a_month_puts_the_weekday_and_hour_charts_beside_the_heatmap() {
+        let mut app = sample_app(View::Month);
+        app.snapshot.previous = Some(timesink_core::data::Previous {
+            range: timesink_core::period::Range::new(1, 30),
+            total: app.snapshot.total / 2,
+            active_days: 20,
+            categories: vec![("Browser".into(), 1000)],
+        });
+        let screen = render(&app, 170, 75);
+        let (map_row, _) = find_on_screen(&screen, "Active time by day and hour").unwrap();
+        let (weekday_row, weekday_col) = find_on_screen(&screen, "An average weekday").unwrap();
+        // Same top row as the heatmap, to the right of it.
+        assert_eq!(weekday_row, map_row, "{screen}");
+        assert!(weekday_col >= HEATMAP_W as usize, "{screen}");
+        assert!(screen.contains("An average hour"), "{screen}");
+        assert!(screen.contains("against the 30 before"), "{screen}");
+        assert!(screen.contains("Active time per day"), "{screen}");
+        // A week is short enough to keep the stacked layout.
+        let week = render(&sample_app(View::Week), 170, 75);
+        let (map_row, _) = find_on_screen(&week, "Active time by day and hour").unwrap();
+        let (weekday_row, _) = find_on_screen(&week, "An average weekday").unwrap();
+        assert!(weekday_row > map_row, "{week}");
     }
 }
